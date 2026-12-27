@@ -1,0 +1,2413 @@
+namespace scultablood
+
+// sculta-blood slice 3 (spike): own Sculta-stack version in Blood.
+// Input: OBJ subset (v/o/f), GLB (binary glTF, hard-surface subset),
+// or pipe DSL (.pipe: part/box/beam/cylinder/at/rot/scale/repeat).
+//   0. Collision hulls: per-part AABB + OBB (PCA axes), UCX_<part>
+//      hull GLB + hull JSON with volume ratios.
+//   1. UV packer with chart cutting: per-part planar projection, long
+//      axis segmented so chart aspect <= ~2 (triangles clipped at segment
+//      boundaries, verts duplicated), shelf packing into [0,1]^2 atlas.
+//   2. GLB output: corner-expanded verts, packed TEXCOORD_0, part names
+//      as node+mesh names, flat normals.
+//   3. Preview renderer: CPU rasterizer, flat shading, depth buffer,
+//      4-view contact sheet, uniform scale across views, PNG (stored zlib).
+// Unsupported GLB features (skinning, morphs, sparse, Draco, external
+// buffers, non-triangle modes) are rejected with a clear error.
+// No CSG, no PBR. Blood 0.0.24 pre-alpha; spike only.
+
+fn sqrt_newton(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = x
+    for i in 0..48 {
+        g = (g + x / g) / 2.0
+    }
+    g
+}
+
+fn absf(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn minf(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn maxf(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn clampf(x: f64, lo: f64, hi: f64) -> f64 {
+    minf(maxf(x, lo), hi)
+}
+
+fn pow2i(e: i64) -> f64 {
+    let r = 1.0
+    if e >= 0 {
+        for i in 0..e.to_u64() { r = r * 2.0 }
+    } else {
+        for i in 0..(0 - e).to_u64() { r = r / 2.0 }
+    }
+    r
+}
+
+// IEEE754 binary32 decode/encode by hand (no bitcast dependency)
+fn f32_decode(bits: u64) -> f64 {
+    let sign: f64 = 1.0
+    if bits / 2147483648 == 1 { sign = -1.0 }
+    let exp = ((bits / 8388608) % 256).to_i64()
+    let frac = (bits % 8388608).to_f64()
+    if exp == 255 {
+        // inf/nan: return a huge sentinel; callers finite-check
+        return sign * 1.0e308
+    }
+    if exp == 0 {
+        return sign * (frac / 8388608.0) * pow2i(-126)
+    }
+    sign * (1.0 + frac / 8388608.0) * pow2i(exp - 127)
+}
+
+fn f32_encode(x: f64) -> u64 {
+    if x == 0.0 { return 0 }
+    let sign: u64 = 0
+    let v = x
+    if v < 0.0 {
+        sign = 2147483648
+        v = 0.0 - v
+    }
+    let e: i64 = 0
+    loop {
+        if v >= 2.0 {
+            v = v / 2.0
+            e = e + 1
+        } else if v < 1.0 {
+            v = v * 2.0
+            e = e - 1
+        } else {
+            break
+        }
+        if e > 200 || e < -200 { break }
+    }
+    let exp = e + 127
+    if exp >= 255 { return sign + 255 * 8388608 }
+    if exp <= 0 { return sign }
+    let frac = ((v - 1.0) * 8388608.0 + 0.5).to_u64()
+    if frac >= 8388608 {
+        return sign + (exp + 1).to_u64() * 8388608
+    }
+    sign + exp.to_u64() * 8388608 + frac
+}
+
+fn fmt_dec(x: f64, places: u64) -> str {
+    let s = ""
+    let v = x
+    let neg = v < 0.0
+    if neg {
+        v = 0.0 - v
+    }
+    let mult: f64 = 1.0
+    for i in 0..places { mult = mult * 10.0 }
+    let scaled = (v * mult + 0.5).to_i64()
+    if neg && scaled > 0 { s.push("-") }
+    let imult = mult.to_i64()
+    std.text.push_i64(mut s, scaled / imult)
+    s.push(".")
+    let frac = scaled % imult
+    let div = imult / 10
+    loop {
+        if div <= 0 { break }
+        std.text.push_i64(mut s, frac / div % 10)
+        div = div / 10
+    }
+    s
+}
+
+fn fmt3(x: f64) -> str { fmt_dec(x, 3) }
+fn fmt6(x: f64) -> str { fmt_dec(x, 6) }
+
+fn tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in line.split(" ") {
+        if t.len() > 0 {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+fn axis_coord(x: f64, y: f64, z: f64, axis: u64) -> f64 {
+    if axis == 0 { x } else if axis == 1 { y } else { z }
+}
+
+fn view_point(view: u64, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    if view == 0 {
+        let x1 = x * 0.819 + z * 0.574
+        let z1 = 0.0 - x * 0.574 + z * 0.819
+        let y2 = y * 0.906 - z1 * 0.423
+        let z2 = y * 0.423 + z1 * 0.906
+        (x1, y2, z2)
+    } else if view == 1 {
+        (x, y, z)
+    } else if view == 2 {
+        (z, y, x)
+    } else {
+        (x, z, y)
+    }
+}
+
+fn palette(part: u64) -> (u64, u64, u64) {
+    let m = part % 8
+    if m == 0 { (214, 120, 60) }
+    else if m == 1 { (80, 150, 210) }
+    else if m == 2 { (90, 190, 120) }
+    else if m == 3 { (210, 190, 80) }
+    else if m == 4 { (180, 100, 200) }
+    else if m == 5 { (90, 200, 200) }
+    else if m == 6 { (220, 90, 90) }
+    else { (160, 170, 190) }
+}
+
+fn crc32(data: [u8]) -> u64 {
+    let crc: u64 = 4294967295
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u64()
+        for k in 0..8 {
+            if crc % 2 == 1 {
+                crc = (crc / 2) ^ 3988292384
+            } else {
+                crc = crc / 2
+            }
+        }
+    }
+    crc ^ 4294967295
+}
+
+fn adler32(data: [u8]) -> u64 {
+    let a: u64 = 1
+    let b: u64 = 0
+    for i in 0..data.len() {
+        a = (a + data[i].to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    b * 65536 + a
+}
+
+fn push_chunk(mut png: std.bytes.Bytes, kind: str, data: [u8]) {
+    png.push_u32_be(data.len().to_u32())
+    let start = png.len()
+    png.push_str(kind)
+    png.push_bytes(data)
+    let crc_data = png.view_of()[start..png.len()]
+    png.push_u32_be(crc32(crc_data).to_u32())
+}
+
+fn die(msg: str) -> u64 needs { std.sys.Stdio } fails { std.Malformed } {
+    let line = "error: "
+    line.push(msg.clone())
+    std.sys.Stdio.eprintln(line)
+    fail std.Malformed { at: 0 }
+}
+
+fn json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c < 32 { out.push(" ") }
+        else { out.push(s[i..i + 1].clone()) }
+    }
+    out
+}
+
+// ---------- minimal JSON parser (node pool) ----------
+// kinds: 0 null, 1 bool, 2 num, 3 str, 4 arr, 5 obj
+fn json_skip_ws(text: str, mut pos: u64) {
+    loop {
+        if pos >= text.len() { break }
+        let c = text.byte(pos)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pos = pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn append_utf8(mut s: str, cp: u64) {
+    // build via bytes then convert; only BMP, surrogates become '?'
+    if cp < 128 {
+        let b: Vec<u8> = []
+        b.push(cp.to_u8())
+        s.push(std.text.from_utf8(b) ?? "?")
+    } else if cp < 2048 {
+        let b: Vec<u8> = []
+        b.push((192 + cp / 64).to_u8())
+        b.push((128 + cp % 64).to_u8())
+        s.push(std.text.from_utf8(b) ?? "?")
+    } else if cp >= 55296 && cp <= 57343 {
+        s.push("?")
+    } else {
+        let b: Vec<u8> = []
+        b.push((224 + cp / 4096).to_u8())
+        b.push((128 + (cp / 64) % 64).to_u8())
+        b.push((128 + cp % 64).to_u8())
+        s.push(std.text.from_utf8(b) ?? "?")
+    }
+}
+
+fn json_parse_string(text: str, mut pos: u64) -> str fails { std.Malformed } {
+    // pos at opening quote
+    pos = pos + 1
+    let out = ""
+    loop {
+        if pos >= text.len() { fail std.Malformed { at: pos } }
+        let c = text.byte(pos)
+        if c == 34 {
+            pos = pos + 1
+            break
+        } else if c == 92 {
+            pos = pos + 1
+            if pos >= text.len() { fail std.Malformed { at: pos } }
+            let e = text.byte(pos)
+            pos = pos + 1
+            if e == 34 { out.push("\"") }
+            else if e == 92 { out.push("\\") }
+            else if e == 47 { out.push("/") }
+            else if e == 98 { append_utf8(mut out, 8) }
+            else if e == 102 { append_utf8(mut out, 12) }
+            else if e == 110 { out.push("\n") }
+            else if e == 114 { out.push("\r") }
+            else if e == 116 { out.push("\t") }
+            else if e == 117 {
+                let cp: u64 = 0
+                for k in 0..4 {
+                    if pos >= text.len() { fail std.Malformed { at: pos } }
+                    let h = text.byte(pos)
+                    pos = pos + 1
+                    cp = cp * 16
+                    if h >= 48 && h <= 57 { cp = cp + (h - 48).to_u64() }
+                    else if h >= 97 && h <= 102 { cp = cp + (h - 87).to_u64() }
+                    else if h >= 65 && h <= 70 { cp = cp + (h - 55).to_u64() }
+                    else { fail std.Malformed { at: pos } }
+                }
+                append_utf8(mut out, cp)
+            } else {
+                fail std.Malformed { at: pos }
+            }
+        } else {
+            // copy one UTF-8 byte; sequence preserved byte-wise
+            out.push(text[pos..pos + 1].clone())
+            pos = pos + 1
+        }
+    }
+    out
+}
+
+fn json_new_node(mut kinds: Vec<u64>, mut nums: Vec<f64>, mut strs: Vec<str>,
+                 mut kids: Vec<Vec<u64>>, mut keys: Vec<Vec<str>>, kind: u64) -> u64 {
+    kinds.push(kind)
+    nums.push(0.0)
+    strs.push("")
+    let empty_k: Vec<u64> = []
+    kids.push(empty_k)
+    let empty_s: Vec<str> = []
+    keys.push(empty_s)
+    kinds.len() - 1
+}
+
+fn json_parse(text: str, mut pos: u64, mut kinds: Vec<u64>, mut nums: Vec<f64>,
+              mut strs: Vec<str>, mut kids: Vec<Vec<u64>>, mut keys: Vec<Vec<str>>) -> u64 fails { std.Malformed } {
+    json_skip_ws(text, mut pos)
+    if pos >= text.len() { fail std.Malformed { at: pos } }
+    let c = text.byte(pos)
+    if c == 123 {
+        // object
+        let id = json_new_node(mut kinds, mut nums, mut strs, mut kids, mut keys, 5)
+        pos = pos + 1
+        json_skip_ws(text, mut pos)
+        if pos < text.len() && text.byte(pos) == 125 {
+            pos = pos + 1
+            return id
+        }
+        loop {
+            json_skip_ws(text, mut pos)
+            if pos >= text.len() || text.byte(pos) != 34 { fail std.Malformed { at: pos } }
+            let key = json_parse_string(text, mut pos)?
+            json_skip_ws(text, mut pos)
+            if pos >= text.len() || text.byte(pos) != 58 { fail std.Malformed { at: pos } }
+            pos = pos + 1
+            let child = json_parse(text, mut pos, mut kinds, mut nums, mut strs, mut kids, mut keys)?
+            kids[id].push(child)
+            keys[id].push(key)
+            json_skip_ws(text, mut pos)
+            if pos < text.len() && text.byte(pos) == 44 {
+                pos = pos + 1
+                continue
+            }
+            if pos < text.len() && text.byte(pos) == 125 {
+                pos = pos + 1
+                break
+            }
+            fail std.Malformed { at: pos }
+        }
+        return id
+    }
+    if c == 91 {
+        let id = json_new_node(mut kinds, mut nums, mut strs, mut kids, mut keys, 4)
+        pos = pos + 1
+        json_skip_ws(text, mut pos)
+        if pos < text.len() && text.byte(pos) == 93 {
+            pos = pos + 1
+            return id
+        }
+        loop {
+            let child = json_parse(text, mut pos, mut kinds, mut nums, mut strs, mut kids, mut keys)?
+            kids[id].push(child)
+            json_skip_ws(text, mut pos)
+            if pos < text.len() && text.byte(pos) == 44 {
+                pos = pos + 1
+                continue
+            }
+            if pos < text.len() && text.byte(pos) == 93 {
+                pos = pos + 1
+                break
+            }
+            fail std.Malformed { at: pos }
+        }
+        return id
+    }
+    if c == 34 {
+        let id = json_new_node(mut kinds, mut nums, mut strs, mut kids, mut keys, 3)
+        strs[id] = json_parse_string(text, mut pos)?
+        return id
+    }
+    if c == 116 || c == 102 {
+        // true / false
+        let id = json_new_node(mut kinds, mut nums, mut strs, mut kids, mut keys, 1)
+        if c == 116 { pos = pos + 4 } else { pos = pos + 5 }
+        if pos > text.len() { fail std.Malformed { at: pos } }
+        return id
+    }
+    if c == 110 {
+        let id = json_new_node(mut kinds, mut nums, mut strs, mut kids, mut keys, 0)
+        pos = pos + 4
+        if pos > text.len() { fail std.Malformed { at: pos } }
+        return id
+    }
+    // number
+    let start = pos
+    loop {
+        if pos >= text.len() { break }
+        let d = text.byte(pos)
+        if (d >= 48 && d <= 57) || d == 45 || d == 43 || d == 46 || d == 101 || d == 69 {
+            pos = pos + 1
+        } else {
+            break
+        }
+    }
+    if pos == start { fail std.Malformed { at: pos } }
+    let id = json_new_node(mut kinds, mut nums, mut strs, mut kids, mut keys, 2)
+    nums[id] = std.num.parse_f64(text[start..pos].clone())?
+    id
+}
+
+fn obj_get(kinds: Vec<u64>, kids: Vec<Vec<u64>>, keys: Vec<Vec<str>>, node: u64, key: str) -> i64 {
+    if kinds[node] != 5 { return -1 }
+    for i in 0..keys[node].len() {
+        if keys[node][i] == key {
+            return kids[node][i].to_i64()
+        }
+    }
+    -1
+}
+
+fn read_u32le(data: Vec<u8>, off: u64) -> u64 {
+    data[off].to_u64() + data[off + 1].to_u64() * 256
+        + data[off + 2].to_u64() * 65536 + data[off + 3].to_u64() * 16777216
+}
+
+fn read_u16le(data: Vec<u8>, off: u64) -> u64 {
+    data[off].to_u64() + data[off + 1].to_u64() * 256
+}
+
+// 4x4 matrices, row-major Vec<f64> of 16
+fn mat_identity() -> Vec<f64> {
+    let m: Vec<f64> = []
+    for i in 0..16 {
+        if i % 5 == 0 { m.push(1.0) } else { m.push(0.0) }
+    }
+    m
+}
+
+fn mat_mul(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let m: Vec<f64> = Vec.filled<f64>(16, 0.0)
+    for r in 0..4 {
+        for c in 0..4 {
+            let s = 0.0
+            for k in 0..4 {
+                s = s + a[r * 4 + k] * b[k * 4 + c]
+            }
+            m[r * 4 + c] = s
+        }
+    }
+    m
+}
+
+fn mat_point(m: Vec<f64>, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    (m[0] * x + m[1] * y + m[2] * z + m[3],
+     m[4] * x + m[5] * y + m[6] * z + m[7],
+     m[8] * x + m[9] * y + m[10] * z + m[11])
+}
+
+// ---------- GLB input ----------
+fn type_comps(t: str) -> u64 {
+    if t == "SCALAR" { 1 }
+    else if t == "VEC2" { 2 }
+    else if t == "VEC3" { 3 }
+    else if t == "VEC4" { 4 }
+    else { 0 }
+}
+
+fn comp_size(ct: u64) -> u64 {
+    if ct == 5120 || ct == 5121 { 1 }
+    else if ct == 5122 || ct == 5123 { 2 }
+    else if ct == 5125 || ct == 5126 { 4 }
+    else { 0 }
+}
+
+fn parse_glb(data: Vec<u8>, mut xs: Vec<f64>, mut ys: Vec<f64>, mut zs: Vec<f64>,
+             mut tri_idx: Vec<u64>, mut tri_part: Vec<u64>, mut part_names: Vec<str>)
+             -> () needs { std.sys.Stdio } fails { std.Malformed, std.Overflow, std.NotFound } {
+    if data.len() < 20 { die("GLB too small")? }
+    if read_u32le(data, 0) != 1179937895 { die("not a GLB (bad magic)")? }
+    if read_u32le(data, 4) != 2 { die("unsupported GLB version (need 2)")? }
+    let total_len = read_u32le(data, 8)
+    if total_len > data.len() { die("GLB length exceeds file")? }
+    let json_text = ""
+    let bin_off: u64 = 0
+    let bin_len: u64 = 0
+    let have_bin = false
+    let off: u64 = 12
+    loop {
+        if off + 8 > total_len { break }
+        let clen = read_u32le(data, off)
+        let ctype = read_u32le(data, off + 4)
+        if off + 8 + clen > total_len { die("GLB chunk overruns file")? }
+        if ctype == 1313821514 {
+            // JSON
+            let jb: Vec<u8> = []
+            for i in 0..clen { jb.push(data[off + 8 + i]) }
+            json_text = std.text.from_utf8(jb)?
+        } else if ctype == 5130562 {
+            // BIN\0
+            bin_off = off + 8
+            bin_len = clen
+            have_bin = true
+        }
+        off = off + 8 + clen
+    }
+    if json_text.len() == 0 { die("GLB has no JSON chunk")? }
+
+    let kinds: Vec<u64> = []
+    let nums: Vec<f64> = []
+    let strs: Vec<str> = []
+    let kids: Vec<Vec<u64>> = []
+    let keys: Vec<Vec<str>> = []
+    let pos: u64 = 0
+    let root = json_parse(json_text, mut pos, mut kinds, mut nums, mut strs, mut kids, mut keys)?
+    if kinds[root] != 5 { die("glTF root is not an object")? }
+
+    // extension / feature rejection
+    let ext_used = obj_get(kinds, kids, keys, root, "extensionsUsed")
+    if ext_used >= 0 {
+        for i in 0..kids[ext_used.to_u64()].len() {
+            let en = strs[kids[ext_used.to_u64()][i]]
+            if en.contains("draco") { die("unsupported: Draco compression")? }
+            if en.contains("quantization") { die("unsupported: KHR_mesh_quantization")? }
+        }
+    }
+    let skins = obj_get(kinds, kids, keys, root, "skins")
+    if skins >= 0 && kids[skins.to_u64()].len() > 0 { die("unsupported: skinning")? }
+    let buffers = obj_get(kinds, kids, keys, root, "buffers")
+    if buffers >= 0 {
+        for i in 0..kids[buffers.to_u64()].len() {
+            let b = kids[buffers.to_u64()][i]
+            if obj_get(kinds, kids, keys, b, "uri") >= 0 {
+                die("unsupported: external buffer URI")?
+            }
+        }
+        if kids[buffers.to_u64()].len() > 1 { die("unsupported: multiple buffers")? }
+    }
+
+    // bufferViews
+    let bv_off: Vec<u64> = []
+    let bv_len: Vec<u64> = []
+    let bv_stride: Vec<u64> = []
+    let bvs = obj_get(kinds, kids, keys, root, "bufferViews")
+    if bvs >= 0 {
+        for i in 0..kids[bvs.to_u64()].len() {
+            let bv = kids[bvs.to_u64()][i]
+            let buf = obj_get(kinds, kids, keys, bv, "buffer")
+            if buf >= 0 && nums[buf.to_u64()] != 0.0 { die("unsupported: bufferView buffer != 0")? }
+            let o = obj_get(kinds, kids, keys, bv, "byteOffset")
+            bv_off.push(if o >= 0 { nums[o.to_u64()].to_u64() } else { 0 })
+            let l = obj_get(kinds, kids, keys, bv, "byteLength")
+            bv_len.push(if l >= 0 { nums[l.to_u64()].to_u64() } else { 0 })
+            let st = obj_get(kinds, kids, keys, bv, "byteStride")
+            bv_stride.push(if st >= 0 { nums[st.to_u64()].to_u64() } else { 0 })
+        }
+    }
+
+    // accessors
+    let acc_bv: Vec<i64> = []
+    let acc_off: Vec<u64> = []
+    let acc_comp: Vec<u64> = []
+    let acc_count: Vec<u64> = []
+    let acc_comps: Vec<u64> = []
+    let acc_norm: Vec<u64> = []
+    let accs = obj_get(kinds, kids, keys, root, "accessors")
+    if accs >= 0 {
+        for i in 0..kids[accs.to_u64()].len() {
+            let a = kids[accs.to_u64()][i]
+            if obj_get(kinds, kids, keys, a, "sparse") >= 0 { die("unsupported: sparse accessor")? }
+            let bv = obj_get(kinds, kids, keys, a, "bufferView")
+            acc_bv.push(if bv >= 0 { nums[bv.to_u64()].to_i64() } else { -1 })
+            let o = obj_get(kinds, kids, keys, a, "byteOffset")
+            acc_off.push(if o >= 0 { nums[o.to_u64()].to_u64() } else { 0 })
+            let ct = obj_get(kinds, kids, keys, a, "componentType")
+            acc_comp.push(if ct >= 0 { nums[ct.to_u64()].to_u64() } else { 0 })
+            let cn = obj_get(kinds, kids, keys, a, "count")
+            acc_count.push(if cn >= 0 { nums[cn.to_u64()].to_u64() } else { 0 })
+            let ty = obj_get(kinds, kids, keys, a, "type")
+            let comps = if ty >= 0 { type_comps(strs[ty.to_u64()]) } else { 0 }
+            if comps == 0 { die("unsupported accessor type")? }
+            acc_comps.push(comps)
+            acc_norm.push(if obj_get(kinds, kids, keys, a, "normalized") >= 0 { 1 } else { 0 })
+        }
+    }
+
+    // meshes / primitives (flattened)
+    let mesh_name: Vec<str> = []
+    let mesh_prim0: Vec<u64> = []
+    let mesh_primn: Vec<u64> = []
+    let prim_pos: Vec<i64> = []
+    let prim_nrm: Vec<i64> = []
+    let prim_uv: Vec<i64> = []
+    let prim_idx: Vec<i64> = []
+    let meshes = obj_get(kinds, kids, keys, root, "meshes")
+    if meshes < 0 { die("glTF has no meshes")? }
+    for mi in 0..kids[meshes.to_u64()].len() {
+        let mesh = kids[meshes.to_u64()][mi]
+        let nm = obj_get(kinds, kids, keys, mesh, "name")
+        mesh_name.push(if nm >= 0 { strs[nm.to_u64()].clone() } else { "" })
+        mesh_prim0.push(prim_pos.len())
+        let prims = obj_get(kinds, kids, keys, mesh, "primitives")
+        if prims < 0 { die("mesh without primitives")? }
+        mesh_primn.push(kids[prims.to_u64()].len())
+        for pi in 0..kids[prims.to_u64()].len() {
+            let prim = kids[prims.to_u64()][pi]
+            if obj_get(kinds, kids, keys, prim, "targets") >= 0 { die("unsupported: morph targets")? }
+            if obj_get(kinds, kids, keys, prim, "extensions") >= 0 { die("unsupported: primitive extensions (Draco?)")? }
+            let mode = obj_get(kinds, kids, keys, prim, "mode")
+            if mode >= 0 && nums[mode.to_u64()] != 4.0 { die("unsupported: non-triangle primitive mode")? }
+            let attrs = obj_get(kinds, kids, keys, prim, "attributes")
+            if attrs < 0 { die("primitive without attributes")? }
+            let at = attrs.to_u64()
+            if obj_get(kinds, kids, keys, at, "JOINTS_0") >= 0 { die("unsupported: skinning (JOINTS_0)")? }
+            if obj_get(kinds, kids, keys, at, "WEIGHTS_0") >= 0 { die("unsupported: skinning (WEIGHTS_0)")? }
+            let p = obj_get(kinds, kids, keys, at, "POSITION")
+            if p < 0 { die("primitive without POSITION")? }
+            prim_pos.push(nums[p.to_u64()].to_i64())
+            let n = obj_get(kinds, kids, keys, at, "NORMAL")
+            prim_nrm.push(if n >= 0 { nums[n.to_u64()].to_i64() } else { -1 })
+            let u = obj_get(kinds, kids, keys, at, "TEXCOORD_0")
+            prim_uv.push(if u >= 0 { nums[u.to_u64()].to_i64() } else { -1 })
+            let ix = obj_get(kinds, kids, keys, prim, "indices")
+            prim_idx.push(if ix >= 0 { nums[ix.to_u64()].to_i64() } else { -1 })
+        }
+    }
+
+    // nodes
+    let node_name: Vec<str> = []
+    let node_mesh: Vec<i64> = []
+    let node_kids: Vec<Vec<u64>> = []
+    let node_mat: Vec<Vec<f64>> = []
+    let nodes = obj_get(kinds, kids, keys, root, "nodes")
+    if nodes >= 0 {
+        for ni in 0..kids[nodes.to_u64()].len() {
+            let node = kids[nodes.to_u64()][ni]
+            if obj_get(kinds, kids, keys, node, "skin") >= 0 { die("unsupported: skinning (node skin)")? }
+            let nm = obj_get(kinds, kids, keys, node, "name")
+            node_name.push(if nm >= 0 { strs[nm.to_u64()].clone() } else { "" })
+            let me = obj_get(kinds, kids, keys, node, "mesh")
+            node_mesh.push(if me >= 0 { nums[me.to_u64()].to_i64() } else { -1 })
+            let ch: Vec<u64> = []
+            let chn = obj_get(kinds, kids, keys, node, "children")
+            if chn >= 0 {
+                for ci in 0..kids[chn.to_u64()].len() {
+                    ch.push(nums[kids[chn.to_u64()][ci]].to_u64())
+                }
+            }
+            node_kids.push(ch)
+            // local matrix: explicit matrix (column-major) or TRS
+            let m = mat_identity()
+            let mx = obj_get(kinds, kids, keys, node, "matrix")
+            if mx >= 0 {
+                let arr = kids[mx.to_u64()]
+                if arr.len() != 16 { die("node matrix must have 16 elements")? }
+                for r in 0..4 {
+                    for c in 0..4 {
+                        m[r * 4 + c] = nums[arr[c * 4 + r]]
+                    }
+                }
+            } else {
+                let t: Vec<f64> = [0.0, 0.0, 0.0]
+                let q: Vec<f64> = [0.0, 0.0, 0.0, 1.0]
+                let s: Vec<f64> = [1.0, 1.0, 1.0]
+                let tn = obj_get(kinds, kids, keys, node, "translation")
+                if tn >= 0 {
+                    for i in 0..3 { t[i] = nums[kids[tn.to_u64()][i]] }
+                }
+                let rn = obj_get(kinds, kids, keys, node, "rotation")
+                if rn >= 0 {
+                    for i in 0..4 { q[i] = nums[kids[rn.to_u64()][i]] }
+                }
+                let sn = obj_get(kinds, kids, keys, node, "scale")
+                if sn >= 0 {
+                    for i in 0..3 { s[i] = nums[kids[sn.to_u64()][i]] }
+                }
+                let x = q[0]
+                let y = q[1]
+                let z = q[2]
+                let w = q[3]
+                m[0] = (1.0 - 2.0 * (y * y + z * z)) * s[0]
+                m[1] = 2.0 * (x * y - z * w) * s[1]
+                m[2] = 2.0 * (x * z + y * w) * s[2]
+                m[3] = t[0]
+                m[4] = 2.0 * (x * y + z * w) * s[0]
+                m[5] = (1.0 - 2.0 * (x * x + z * z)) * s[1]
+                m[6] = 2.0 * (y * z - x * w) * s[2]
+                m[7] = t[1]
+                m[8] = 2.0 * (x * z - y * w) * s[0]
+                m[9] = 2.0 * (y * z + x * w) * s[1]
+                m[10] = (1.0 - 2.0 * (x * x + y * y)) * s[2]
+                m[11] = t[2]
+            }
+            node_mat.push(m)
+        }
+    }
+
+    // scene roots
+    let roots: Vec<u64> = []
+    let scenes = obj_get(kinds, kids, keys, root, "scenes")
+    let scene_idx = obj_get(kinds, kids, keys, root, "scene")
+    if scenes >= 0 && kids[scenes.to_u64()].len() > 0 {
+        let si = if scene_idx >= 0 { nums[scene_idx.to_u64()].to_u64() } else { 0 }
+        if si < kids[scenes.to_u64()].len() {
+            let sc = kids[scenes.to_u64()][si]
+            let sn = obj_get(kinds, kids, keys, sc, "nodes")
+            if sn >= 0 {
+                for i in 0..kids[sn.to_u64()].len() {
+                    roots.push(nums[kids[sn.to_u64()][i]].to_u64())
+                }
+            }
+        }
+    }
+    if roots.len() == 0 {
+        for ni in 0..node_name.len() { roots.push(ni) }
+    }
+
+    // traversal stack: (node index or mesh-only marker, world matrix, label)
+    // node index >=0; mesh-only encoded as node = mesh + 1000000 when no nodes
+    let stack_node: Vec<u64> = []
+    let stack_mat: Vec<Vec<f64>> = []
+    if node_name.len() == 0 {
+        let ri = mesh_name.len()
+        loop {
+            if ri == 0 { break }
+            ri = ri - 1
+            stack_node.push(ri + 1000000)
+            stack_mat.push(mat_identity())
+        }
+    } else {
+        let ri = roots.len()
+        loop {
+            if ri == 0 { break }
+            ri = ri - 1
+            if roots[ri] >= node_name.len() { die("scene node index out of range")? }
+            stack_node.push(roots[ri])
+            stack_mat.push(mat_identity())
+        }
+    }
+
+    loop {
+        if stack_node.len() == 0 { break }
+        let cur = stack_node.pop()?
+        let parent = stack_mat.pop()?
+        let mesh_i: i64 = -1
+        let label = ""
+        let world = parent.clone()
+        if cur >= 1000000 {
+            mesh_i = (cur - 1000000).to_i64()
+            label = mesh_name[mesh_i.to_u64()].clone()
+        } else {
+            world = mat_mul(parent, node_mat[cur])
+            mesh_i = node_mesh[cur]
+            label = node_name[cur].clone()
+            // push children reversed to preserve order
+            let ci = node_kids[cur].len()
+            loop {
+                if ci == 0 { break }
+                ci = ci - 1
+                if node_kids[cur][ci] >= node_name.len() { die("child node index out of range")? }
+                stack_node.push(node_kids[cur][ci])
+                stack_mat.push(world.clone())
+            }
+        }
+        if mesh_i < 0 { continue }
+        let mi = mesh_i.to_u64()
+        if mi >= mesh_name.len() { die("node mesh index out of range")? }
+        if label.len() == 0 { label = mesh_name[mi].clone() }
+        for pi in 0..mesh_primn[mi] {
+            let prim = mesh_prim0[mi] + pi
+            let pname = label.clone()
+            if mesh_primn[mi] > 1 {
+                pname.push("_p")
+                std.text.push_u64(mut pname, pi)
+            }
+            if pname.len() == 0 {
+                pname.push("part")
+                std.text.push_u64(mut pname, part_names.len())
+            }
+            // validate + read POSITION
+            let pa = prim_pos[prim].to_u64()
+            if pa >= acc_comp.len() { die("POSITION accessor out of range")? }
+            if acc_comp[pa] != 5126 || acc_comps[pa] != 3 { die("unsupported: POSITION must be float VEC3")? }
+            if acc_norm[pa] != 0 { die("unsupported: normalized POSITION")? }
+            let vcount = acc_count[pa]
+            // NORMAL / TEXCOORD validation (read + finite-check; shading is flat)
+            let na = prim_nrm[prim]
+            if na >= 0 {
+                let a = na.to_u64()
+                if a >= acc_comp.len() || acc_comp[a] != 5126 || acc_comps[a] != 3 {
+                    die("unsupported: NORMAL must be float VEC3")?
+                }
+                if acc_count[a] != vcount { die("NORMAL count != POSITION count")? }
+            }
+            let ua = prim_uv[prim]
+            if ua >= 0 {
+                let a = ua.to_u64()
+                if a >= acc_comp.len() || acc_comps[a] != 2 { die("unsupported: TEXCOORD_0 must be VEC2")? }
+                if acc_comp[a] != 5126 && acc_norm[a] == 0 {
+                    die("unsupported: TEXCOORD_0 must be float or normalized int")?
+                }
+                if acc_count[a] != vcount { die("TEXCOORD_0 count != POSITION count")? }
+            }
+            if !have_bin { die("GLB has no BIN chunk")? }
+            let base_vert = xs.len()
+            // read one accessor's scalars: closure-free inline via helper arrays
+            for vi in 0..vcount {
+                let px = acc_scalar(data, bin_off, bin_len, acc_bv, acc_off, acc_comp, acc_comps, acc_norm, bv_off, bv_stride, pa, vi, 0)?
+                let py = acc_scalar(data, bin_off, bin_len, acc_bv, acc_off, acc_comp, acc_comps, acc_norm, bv_off, bv_stride, pa, vi, 1)?
+                let pz = acc_scalar(data, bin_off, bin_len, acc_bv, acc_off, acc_comp, acc_comps, acc_norm, bv_off, bv_stride, pa, vi, 2)?
+                if absf(px) > 1.0e30 || absf(py) > 1.0e30 || absf(pz) > 1.0e30 {
+                    die("non-finite POSITION value")?
+                }
+                if na >= 0 {
+                    let nx = acc_scalar(data, bin_off, bin_len, acc_bv, acc_off, acc_comp, acc_comps, acc_norm, bv_off, bv_stride, na.to_u64(), vi, 0)?
+                    if absf(nx) > 1.0e30 { die("non-finite NORMAL value")? }
+                }
+                if ua >= 0 {
+                    let uu = acc_scalar(data, bin_off, bin_len, acc_bv, acc_off, acc_comp, acc_comps, acc_norm, bv_off, bv_stride, ua.to_u64(), vi, 0)?
+                    let vv = acc_scalar(data, bin_off, bin_len, acc_bv, acc_off, acc_comp, acc_comps, acc_norm, bv_off, bv_stride, ua.to_u64(), vi, 1)?
+                    if absf(uu) > 1.0e30 || absf(vv) > 1.0e30 { die("non-finite TEXCOORD_0 value")? }
+                }
+                let wp = mat_point(world, px, py, pz)
+                xs.push(wp.0)
+                ys.push(wp.1)
+                zs.push(wp.2)
+            }
+            part_names.push(pname)
+            let part_id = part_names.len() - 1
+            let ia = prim_idx[prim]
+            if ia >= 0 {
+                let a = ia.to_u64()
+                if a >= acc_comp.len() { die("indices accessor out of range")? }
+                if acc_comps[a] != 1 { die("indices must be SCALAR")? }
+                if acc_comp[a] != 5121 && acc_comp[a] != 5123 && acc_comp[a] != 5125 {
+                    die("unsupported: indices componentType")?
+                }
+                if acc_count[a] % 3 != 0 { die("index count not multiple of 3")? }
+                for ii in 0..acc_count[a] {
+                    let idx = acc_scalar(data, bin_off, bin_len, acc_bv, acc_off, acc_comp, acc_comps, acc_norm, bv_off, bv_stride, a, ii, 0)?
+                    if idx < 0.0 || idx.to_u64() >= vcount { die("index out of range")? }
+                    tri_idx.push(base_vert + idx.to_u64())
+                    if ii % 3 == 2 { tri_part.push(part_id) }
+                }
+            } else {
+                if vcount % 3 != 0 { die("non-indexed vertex count not multiple of 3")? }
+                for vi in 0..vcount {
+                    tri_idx.push(base_vert + vi)
+                    if vi % 3 == 2 { tri_part.push(part_id) }
+                }
+            }
+        }
+    }
+    if part_names.len() == 0 { die("no mesh primitives found in GLB")? }
+    return
+}
+
+fn acc_scalar(data: Vec<u8>, bin_off: u64, bin_len: u64,
+              acc_bv: Vec<i64>, acc_off: Vec<u64>, acc_comp: Vec<u64>,
+              acc_comps: Vec<u64>, acc_norm: Vec<u64>,
+              bv_off: Vec<u64>, bv_stride: Vec<u64>,
+              acc: u64, index: u64, comp: u64) -> f64 needs { std.sys.Stdio } fails { std.Malformed } {
+    let bv = acc_bv[acc]
+    if bv < 0 { die("accessor without bufferView (sparse/zero unsupported)")? }
+    let bvi = bv.to_u64()
+    if bvi >= bv_off.len() { die("bufferView index out of range")? }
+    let ct = acc_comp[acc]
+    let cs = comp_size(ct)
+    if cs == 0 { die("unsupported componentType")? }
+    let elem = cs * acc_comps[acc]
+    let stride = bv_stride[bvi]
+    if stride == 0 { stride = elem }
+    if stride < elem { die("bufferView byteStride smaller than element")? }
+    let at = bin_off + bv_off[bvi] + acc_off[acc] + index * stride + comp * cs
+    if at + cs > bin_off + bin_len { die("accessor data overruns BIN chunk")? }
+    if ct == 5126 {
+        return f32_decode(read_u32le(data, at))
+    }
+    if ct == 5125 {
+        return read_u32le(data, at).to_f64()
+    }
+    if ct == 5123 {
+        let v = read_u16le(data, at).to_f64()
+        if acc_norm[acc] != 0 { return v / 65535.0 }
+        return v
+    }
+    if ct == 5121 {
+        let v = data[at].to_f64()
+        if acc_norm[acc] != 0 { return v / 255.0 }
+        return v
+    }
+    if ct == 5122 {
+        let raw = read_u16le(data, at)
+        let v = if raw >= 32768 { raw.to_f64() - 65536.0 } else { raw.to_f64() }
+        if acc_norm[acc] != 0 { return maxf(v / 32767.0, -1.0) }
+        return v
+    }
+    if ct == 5120 {
+        let raw = data[at].to_u64()
+        let v = if raw >= 128 { raw.to_f64() - 256.0 } else { raw.to_f64() }
+        if acc_norm[acc] != 0 { return maxf(v / 127.0, -1.0) }
+        return v
+    }
+    die("unsupported componentType")?
+    0.0
+}
+
+// ---------- chart cutting helpers ----------
+// clip polygon (parallel arrays) against axis coord bound; keep_ge=true
+// keeps coord >= bound, else coord <= bound. Writes into out arrays.
+fn clip_axis(px: Vec<f64>, py: Vec<f64>, pz: Vec<f64>, axis: u64, bound: f64, keep_ge: bool,
+             mut ox: Vec<f64>, mut oy: Vec<f64>, mut oz: Vec<f64>) {
+    let n = px.len()
+    if n == 0 { return }
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ci = axis_coord(px[i], py[i], pz[i], axis)
+        let cj = axis_coord(px[j], py[j], pz[j], axis)
+        let in_i = if keep_ge { ci >= bound - 0.0000001 } else { ci <= bound + 0.0000001 }
+        let in_j = if keep_ge { cj >= bound - 0.0000001 } else { cj <= bound + 0.0000001 }
+        if in_i {
+            ox.push(px[i])
+            oy.push(py[i])
+            oz.push(pz[i])
+        }
+        if in_i != in_j {
+            let t = (bound - ci) / (cj - ci)
+            ox.push(px[i] + (px[j] - px[i]) * t)
+            oy.push(py[i] + (py[j] - py[i]) * t)
+            oz.push(pz[i] + (pz[j] - pz[i]) * t)
+        }
+    }
+}
+
+// shelf-pack charts at scale; writes chart_x/chart_y; true if all fit
+fn pack_attempt(order: Vec<u64>, ch_rw: Vec<f64>, ch_rh: Vec<f64>, scale: f64, pad: f64,
+                mut ch_x: Vec<f64>, mut ch_y: Vec<f64>) -> bool {
+    let cx = pad
+    let cy = pad
+    let shelf_h = 0.0
+    for oi in 0..order.len() {
+        let p = order[oi]
+        let w = ch_rw[p] * scale
+        let h = ch_rh[p] * scale
+        if w + pad * 2.0 > 1.0 { return false }
+        if h + pad * 2.0 > 1.0 { return false }
+        if cx + w + pad > 1.0 {
+            cx = pad
+            cy = cy + shelf_h + pad
+            shelf_h = 0.0
+        }
+        if cy + h + pad > 1.0 { return false }
+        ch_x[p] = cx
+        ch_y[p] = cy
+        cx = cx + w + pad
+        shelf_h = maxf(shelf_h, h)
+    }
+    true
+}
+
+// ---------- pipe DSL (slice 3) ----------
+// One part per line, ops separated by | :
+//   part(name) | box(sx,sy,sz) | at(x,y,z) | rot(rx,ry,rz) | scale(sx,sy,sz)
+//   part(name_{i}) | beam(len,h,w) | at(x,y,z) | repeat(n,dx,dy,dz)
+//   part(name) | cylinder(r,h,seg) | at(x,y,z)
+// box/beam centred at origin; cylinder axis = Y. Canonical transform
+// order regardless of written order: scale -> rot (deg, X then Y then Z)
+// -> at -> repeat offset. {i} in the name is replaced by the repeat
+// index (auto suffix _i when absent and n > 1). # starts a comment.
+// Unknown ops, wrong arg counts, non-positive sizes and duplicate part
+// names are rejected with the line number. No CSG.
+
+fn sin_taylor(x: f64) -> f64 {
+    // range-reduce to [-pi, pi], Taylor to x^13
+    let pi = 3.141592653589793
+    let v = x
+    loop {
+        if v > pi { v = v - 2.0 * pi }
+        else if v < 0.0 - pi { v = v + 2.0 * pi }
+        else { break }
+    }
+    let v2 = v * v
+    let term = v
+    let sum = v
+    for k in 1..7 {
+        term = 0.0 - term * v2 / ((2 * k).to_f64() * (2 * k + 1).to_f64())
+        sum = sum + term
+    }
+    sum
+}
+
+fn cos_taylor(x: f64) -> f64 {
+    sin_taylor(x + 1.5707963267948966)
+}
+
+fn pipe_die(line_no: u64, msg: str) -> () needs { std.sys.Stdio } fails { std.Malformed } {
+    let s = "pipe line "
+    std.text.push_u64(mut s, line_no)
+    s.push(": ")
+    s.push(msg.clone())
+    let _ = die(s)?
+}
+
+fn pipe_num(tok: str, line_no: u64) -> f64 needs { std.sys.Stdio } fails { std.Malformed } {
+    let t = tok.trim()
+    if t.len() == 0 { pipe_die(line_no, "empty number")? }
+    let digits: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c >= 48 && c <= 57 { digits = digits + 1 }
+        else if c == 45 || c == 43 || c == 46 || c == 101 || c == 69 { }
+        else { pipe_die(line_no, "bad number")? }
+    }
+    if digits == 0 { pipe_die(line_no, "bad number")? }
+    let v = std.num.parse_f64(t)?
+    if v > 1.0e15 || v < -1.0e15 { pipe_die(line_no, "number out of range")? }
+    v
+}
+
+fn pipe_int(tok: str, line_no: u64) -> u64 needs { std.sys.Stdio } fails { std.Malformed, std.Overflow } {
+    let t = tok.trim()
+    if t.len() == 0 { pipe_die(line_no, "empty integer")? }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < 48 || c > 57 { pipe_die(line_no, "expected non-negative integer")? }
+    }
+    std.num.parse_u64(t)?
+}
+
+// split "name(a, b, c)" -> (name, args); bare "name" -> (name, [])
+fn pipe_op(seg: str, line_no: u64) -> (str, Vec<str>)
+    needs { std.sys.Stdio } fails { std.Malformed } {
+    let s = seg.trim()
+    let open: i64 = -1
+    for i in 0..s.len() {
+        if s.byte(i) == 40 { open = i.to_i64() }
+    }
+    if open < 0 {
+        let none: Vec<str> = []
+        return (s.clone(), none)
+    }
+    if s.byte(s.len() - 1) != 41 { pipe_die(line_no, "missing closing )")? }
+    let name = s[0..open.to_u64()].trim()
+    let inner = s[open.to_u64() + 1..s.len() - 1].trim()
+    let args: Vec<str> = []
+    if inner.len() > 0 {
+        for a in inner.split(",") {
+            args.push(a.trim().clone())
+        }
+    }
+    (name.clone(), args)
+}
+
+fn pipe_args(args: Vec<str>, want: u64, op: str, line_no: u64) -> ()
+    needs { std.sys.Stdio } fails { std.Malformed } {
+    if args.len() != want {
+        let s = "op "
+        s.push(op.clone())
+        s.push(" wants ")
+        std.text.push_u64(mut s, want)
+        s.push(" args, got ")
+        std.text.push_u64(mut s, args.len())
+        pipe_die(line_no, s)?
+    }
+}
+
+fn parse_pipe(text: str, mut xs: Vec<f64>, mut ys: Vec<f64>, mut zs: Vec<f64>,
+              mut tri_idx: Vec<u64>, mut tri_part: Vec<u64>, mut part_names: Vec<str>)
+              -> () needs { std.sys.Stdio } fails { std.Malformed, std.Overflow } {
+    let line_no: u64 = 0
+    for raw_line in text.lines() {
+        line_no = line_no + 1
+        let line = raw_line.split("#")[0].trim()
+        if line.len() == 0 { continue }
+        let segs = line.split("|")
+        // per-line state
+        let name_tmpl = ""
+        let prim = ""
+        let prim_a = 0.0
+        let prim_b = 0.0
+        let prim_c = 0.0
+        let prim_seg: u64 = 0
+        let at_x = 0.0
+        let at_y = 0.0
+        let at_z = 0.0
+        let rot_x = 0.0
+        let rot_y = 0.0
+        let rot_z = 0.0
+        let sc_x = 1.0
+        let sc_y = 1.0
+        let sc_z = 1.0
+        let rep_n: u64 = 1
+        let rep_dx = 0.0
+        let rep_dy = 0.0
+        let rep_dz = 0.0
+        let seen_part = false
+        let seen_at = false
+        let seen_rot = false
+        let seen_scale = false
+        let seen_repeat = false
+        for si in 0..segs.len() {
+            let op = pipe_op(segs[si], line_no)?
+            let op_name = op.0
+            let args = op.1
+            if op_name == "part" {
+                if si != 0 || seen_part { pipe_die(line_no, "part() must be first op")? }
+                pipe_args(args, 1, op_name, line_no)?
+                name_tmpl = args[0].trim().clone()
+                if name_tmpl.len() == 0 { pipe_die(line_no, "empty part name")? }
+                for i in 0..name_tmpl.len() {
+                    let c = name_tmpl.byte(i)
+                    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                        || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46
+                        || c == 123 || c == 125
+                    if !ok { pipe_die(line_no, "bad character in part name")? }
+                }
+                seen_part = true
+            } else if op_name == "box" || op_name == "beam" {
+                if prim.len() > 0 { pipe_die(line_no, "exactly one primitive per part")? }
+                pipe_args(args, 3, op_name, line_no)?
+                prim = op_name.clone()
+                prim_a = pipe_num(args[0], line_no)?
+                prim_b = pipe_num(args[1], line_no)?
+                prim_c = pipe_num(args[2], line_no)?
+                if prim_a <= 0.0 || prim_b <= 0.0 || prim_c <= 0.0 {
+                    pipe_die(line_no, "box/beam sizes must be > 0")?
+                }
+            } else if op_name == "cylinder" {
+                if prim.len() > 0 { pipe_die(line_no, "exactly one primitive per part")? }
+                pipe_args(args, 3, op_name, line_no)?
+                prim = op_name.clone()
+                prim_a = pipe_num(args[0], line_no)?
+                prim_b = pipe_num(args[1], line_no)?
+                prim_seg = pipe_int(args[2], line_no)?
+                if prim_a <= 0.0 || prim_b <= 0.0 {
+                    pipe_die(line_no, "cylinder r/h must be > 0")?
+                }
+                if prim_seg < 3 || prim_seg > 128 {
+                    pipe_die(line_no, "cylinder seg must be 3..128")?
+                }
+            } else if op_name == "at" {
+                if seen_at { pipe_die(line_no, "duplicate at()")? }
+                pipe_args(args, 3, op_name, line_no)?
+                at_x = pipe_num(args[0], line_no)?
+                at_y = pipe_num(args[1], line_no)?
+                at_z = pipe_num(args[2], line_no)?
+                seen_at = true
+            } else if op_name == "rot" {
+                if seen_rot { pipe_die(line_no, "duplicate rot()")? }
+                pipe_args(args, 3, op_name, line_no)?
+                rot_x = pipe_num(args[0], line_no)?
+                rot_y = pipe_num(args[1], line_no)?
+                rot_z = pipe_num(args[2], line_no)?
+                seen_rot = true
+            } else if op_name == "scale" {
+                if seen_scale { pipe_die(line_no, "duplicate scale()")? }
+                pipe_args(args, 3, op_name, line_no)?
+                sc_x = pipe_num(args[0], line_no)?
+                sc_y = pipe_num(args[1], line_no)?
+                sc_z = pipe_num(args[2], line_no)?
+                if sc_x <= 0.0 || sc_y <= 0.0 || sc_z <= 0.0 {
+                    pipe_die(line_no, "scale must be > 0")?
+                }
+                seen_scale = true
+            } else if op_name == "repeat" {
+                if seen_repeat { pipe_die(line_no, "duplicate repeat()")? }
+                pipe_args(args, 4, op_name, line_no)?
+                rep_n = pipe_int(args[0], line_no)?
+                rep_dx = pipe_num(args[1], line_no)?
+                rep_dy = pipe_num(args[2], line_no)?
+                rep_dz = pipe_num(args[3], line_no)?
+                if rep_n < 1 || rep_n > 1000 {
+                    pipe_die(line_no, "repeat count must be 1..1000")?
+                }
+                seen_repeat = true
+            } else {
+                let s = "unknown op "
+                s.push(op_name.clone())
+                pipe_die(line_no, s)?
+            }
+        }
+        if !seen_part { pipe_die(line_no, "missing part()")? }
+        if prim.len() == 0 { pipe_die(line_no, "missing primitive (box/beam/cylinder)")? }
+
+        // local template geometry
+        let lx: Vec<f64> = []
+        let ly: Vec<f64> = []
+        let lz: Vec<f64> = []
+        let lt: Vec<u64> = []
+        if prim == "cylinder" {
+            let r = prim_a
+            let h = prim_b
+            let seg = prim_seg
+            for i in 0..seg {
+                let th = 6.283185307179586 * i.to_f64() / seg.to_f64()
+                lx.push(r * cos_taylor(th))
+                ly.push(0.0 - h / 2.0)
+                lz.push(r * sin_taylor(th))
+            }
+            for i in 0..seg {
+                let th = 6.283185307179586 * i.to_f64() / seg.to_f64()
+                lx.push(r * cos_taylor(th))
+                ly.push(h / 2.0)
+                lz.push(r * sin_taylor(th))
+            }
+            let cb = lx.len()
+            lx.push(0.0)
+            ly.push(0.0 - h / 2.0)
+            lz.push(0.0)
+            let ct = lx.len()
+            lx.push(0.0)
+            ly.push(h / 2.0)
+            lz.push(0.0)
+            for i in 0..seg {
+                let j = (i + 1) % seg
+                // side (outward), bottom cap, top cap
+                lt.push(i)
+                lt.push(seg + i)
+                lt.push(seg + j)
+                lt.push(i)
+                lt.push(seg + j)
+                lt.push(j)
+                lt.push(cb)
+                lt.push(j)
+                lt.push(i)
+                lt.push(ct)
+                lt.push(seg + i)
+                lt.push(seg + j)
+            }
+        } else {
+            // box/beam corners, idx = xi*4 + yi*2 + zi (fixture order)
+            for xi in 0..2 {
+                for yi in 0..2 {
+                    for zi in 0..2 {
+                        lx.push((xi.to_f64() - 0.5) * prim_a)
+                        ly.push((yi.to_f64() - 0.5) * prim_b)
+                        lz.push((zi.to_f64() - 0.5) * prim_c)
+                    }
+                }
+            }
+            let faces: Vec<u64> = [0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5,
+                                   0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6,
+                                   0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3]
+            for i in 0..faces.len() { lt.push(faces[i]) }
+        }
+
+        let deg = 0.017453292519943295
+        let cxr = cos_taylor(rot_x * deg)
+        let sxr = sin_taylor(rot_x * deg)
+        let cyr = cos_taylor(rot_y * deg)
+        let syr = sin_taylor(rot_y * deg)
+        let czr = cos_taylor(rot_z * deg)
+        let szr = sin_taylor(rot_z * deg)
+
+        for rep in 0..rep_n {
+            // resolve name: {i} substitution or auto suffix
+            let pname = ""
+            let has_ph = name_tmpl.contains("{i}")
+            if has_ph {
+                let rest = name_tmpl.clone()
+                loop {
+                    let found: i64 = -1
+                    if rest.len() >= 3 {
+                        for i in 0..(rest.len() - 2) {
+                            if rest[i..i + 3] == "{i}" { found = i.to_i64() }
+                        }
+                    }
+                    if found < 0 {
+                        pname.push(rest.clone())
+                        break
+                    }
+                    pname.push(rest[0..found.to_u64()].clone())
+                    std.text.push_u64(mut pname, rep)
+                    rest = rest[found.to_u64() + 3..rest.len()].clone()
+                }
+            } else {
+                pname.push(name_tmpl.clone())
+                if rep_n > 1 {
+                    pname.push("_")
+                    std.text.push_u64(mut pname, rep)
+                }
+            }
+            for p in 0..part_names.len() {
+                if part_names[p] == pname {
+                    let s = "duplicate part name "
+                    s.push(pname.clone())
+                    pipe_die(line_no, s)?
+                }
+            }
+            let part_id = part_names.len()
+            part_names.push(pname.clone())
+            let vbase = xs.len()
+            for i in 0..lx.len() {
+                let px = lx[i] * sc_x
+                let py = ly[i] * sc_y
+                let pz = lz[i] * sc_z
+                // rot X, then Y, then Z
+                let y1 = py * cxr - pz * sxr
+                let z1 = py * sxr + pz * cxr
+                let x2 = px * cyr + z1 * syr
+                let z2 = 0.0 - px * syr + z1 * cyr
+                let x3 = x2 * czr - y1 * szr
+                let y3 = x2 * szr + y1 * czr
+                xs.push(x3 + at_x + rep_dx * rep.to_f64())
+                ys.push(y3 + at_y + rep_dy * rep.to_f64())
+                zs.push(z2 + at_z + rep_dz * rep.to_f64())
+            }
+            for i in 0..(lt.len() / 3) {
+                tri_idx.push(vbase + lt[i * 3])
+                tri_idx.push(vbase + lt[i * 3 + 1])
+                tri_idx.push(vbase + lt[i * 3 + 2])
+                tri_part.push(part_id)
+            }
+        }
+    }
+}
+
+fn run() -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: sculta-blood <input.obj|input.glb|input.pipe> <output_prefix>")
+        return
+    }
+    let input_path = args[0].clone()
+    let prefix = args[1].clone()
+
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let zs: Vec<f64> = []
+    let tri_idx: Vec<u64> = []
+    let tri_part: Vec<u64> = []
+    let part_names: Vec<str> = []
+    let input_format = "obj"
+
+    if input_path.ends_with(".pipe") {
+        input_format = "pipe"
+        let text = std.sys.Fs.read_text(input_path)?
+        parse_pipe(text, mut xs, mut ys, mut zs, mut tri_idx, mut tri_part, mut part_names)?
+    } else if input_path.ends_with(".glb") || input_path.ends_with(".GLB") {
+        input_format = "glb"
+        let data = std.sys.Fs.read(input_path)?
+        parse_glb(data, mut xs, mut ys, mut zs, mut tri_idx, mut tri_part, mut part_names)?
+    } else {
+        let text = std.sys.Fs.read_text(input_path)?
+        let cur_part: u64 = 0
+        let have_part = false
+        for line in text.lines() {
+            let toks = tokens(line.trim())
+            if toks.len() == 0 { continue }
+            if toks[0] == "v" && toks.len() >= 4 {
+                xs.push(std.num.parse_f64(toks[1])?)
+                ys.push(std.num.parse_f64(toks[2])?)
+                zs.push(std.num.parse_f64(toks[3])?)
+            } else if toks[0] == "o" && toks.len() >= 2 {
+                part_names.push(toks[1].clone())
+                cur_part = part_names.len() - 1
+                have_part = true
+            } else if toks[0] == "f" && toks.len() >= 4 {
+                if !have_part {
+                    part_names.push("default")
+                    cur_part = 0
+                    have_part = true
+                }
+                for c in 1..4 {
+                    let head = toks[c].split("/")[0].clone()
+                    tri_idx.push(std.num.parse_u64(head)? - 1)
+                }
+                tri_part.push(cur_part)
+            }
+        }
+    }
+    let nverts_in = xs.len()
+    let ntris_in = tri_part.len()
+    let nparts = part_names.len()
+    if nparts == 0 || ntris_in == 0 { die("input has no triangles")? }
+
+    // ---- per-part bbox ----
+    let pminx: Vec<f64> = Vec.filled<f64>(nparts, 1000000000.0)
+    let pminy: Vec<f64> = Vec.filled<f64>(nparts, 1000000000.0)
+    let pminz: Vec<f64> = Vec.filled<f64>(nparts, 1000000000.0)
+    let pmaxx: Vec<f64> = Vec.filled<f64>(nparts, -1000000000.0)
+    let pmaxy: Vec<f64> = Vec.filled<f64>(nparts, -1000000000.0)
+    let pmaxz: Vec<f64> = Vec.filled<f64>(nparts, -1000000000.0)
+    for t in 0..ntris_in {
+        let p = tri_part[t]
+        for c in 0..3 {
+            let vi = tri_idx[t * 3 + c]
+            pminx[p] = minf(pminx[p], xs[vi])
+            pminy[p] = minf(pminy[p], ys[vi])
+            pminz[p] = minf(pminz[p], zs[vi])
+            pmaxx[p] = maxf(pmaxx[p], xs[vi])
+            pmaxy[p] = maxf(pmaxy[p], ys[vi])
+            pmaxz[p] = maxf(pmaxz[p], zs[vi])
+        }
+    }
+    let gminx = 1000000000.0
+    let gminy = 1000000000.0
+    let gminz = 1000000000.0
+    let gmaxx = -1000000000.0
+    let gmaxy = -1000000000.0
+    let gmaxz = -1000000000.0
+    for p in 0..nparts {
+        gminx = minf(gminx, pminx[p])
+        gminy = minf(gminy, pminy[p])
+        gminz = minf(gminz, pminz[p])
+        gmaxx = maxf(gmaxx, pmaxx[p])
+        gmaxy = maxf(gmaxy, pmaxy[p])
+        gmaxz = maxf(gmaxz, pmaxz[p])
+    }
+
+    // ---- charts: per part, drop smallest axis, segment long axis ----
+    let ch_part: Vec<u64> = []
+    let ch_ax0: Vec<u64> = []
+    let ch_ax1: Vec<u64> = []
+    let ch_o0: Vec<f64> = []
+    let ch_o1: Vec<f64> = []
+    let ch_rw: Vec<f64> = []
+    let ch_rh: Vec<f64> = []
+    let part_chart0: Vec<u64> = Vec.filled<u64>(nparts, 0)
+    let part_segs: Vec<u64> = Vec.filled<u64>(nparts, 1)
+    let part_long_axis: Vec<u64> = Vec.filled<u64>(nparts, 0)
+    let part_long_min: Vec<f64> = Vec.filled<f64>(nparts, 0.0)
+    let part_seg_len: Vec<f64> = Vec.filled<f64>(nparts, 1.0)
+    for p in 0..nparts {
+        let ex = maxf(pmaxx[p] - pminx[p], 0.001)
+        let ey = maxf(pmaxy[p] - pminy[p], 0.001)
+        let ez = maxf(pmaxz[p] - pminz[p], 0.001)
+        let ax0: u64 = 0
+        let ax1: u64 = 1
+        let pw = ex
+        let ph = ey
+        if ez <= ex && ez <= ey {
+            ax0 = 0
+            ax1 = 1
+            pw = ex
+            ph = ey
+        } else if ey <= ex && ey <= ez {
+            ax0 = 0
+            ax1 = 2
+            pw = ex
+            ph = ez
+        } else {
+            ax0 = 1
+            ax1 = 2
+            pw = ey
+            ph = ez
+        }
+        let min0 = axis_coord(pminx[p], pminy[p], pminz[p], ax0)
+        let min1 = axis_coord(pminx[p], pminy[p], pminz[p], ax1)
+        let long_is0 = pw >= ph
+        let long_len = if long_is0 { pw } else { ph }
+        let short_len = if long_is0 { ph } else { pw }
+        let segs = (long_len / (2.0 * short_len) + 0.999).to_u64()
+        if segs < 1 { segs = 1 }
+        if segs > 256 { segs = 256 }
+        let seg_len = long_len / segs.to_f64()
+        part_chart0[p] = ch_part.len()
+        part_segs[p] = segs
+        part_long_axis[p] = if long_is0 { ax0 } else { ax1 }
+        part_long_min[p] = if long_is0 { min0 } else { min1 }
+        part_seg_len[p] = seg_len
+        for s in 0..segs {
+            ch_part.push(p)
+            ch_ax0.push(ax0)
+            ch_ax1.push(ax1)
+            if long_is0 {
+                ch_o0.push(min0 + seg_len * s.to_f64())
+                ch_o1.push(min1)
+                ch_rw.push(seg_len)
+                ch_rh.push(ph)
+            } else {
+                ch_o0.push(min0)
+                ch_o1.push(min1 + seg_len * s.to_f64())
+                ch_rw.push(pw)
+                ch_rh.push(seg_len)
+            }
+        }
+    }
+    let ncharts = ch_part.len()
+
+    // ---- clip triangles at segment boundaries -> corner-expanded out ----
+    let oxs: Vec<f64> = []
+    let oys: Vec<f64> = []
+    let ozs: Vec<f64> = []
+    let otri_part: Vec<u64> = []
+    let otri_chart: Vec<u64> = []
+    for t in 0..ntris_in {
+        let p = tri_part[t]
+        let la = part_long_axis[p]
+        let lmin = part_long_min[p]
+        let seg_len = part_seg_len[p]
+        let segs = part_segs[p]
+        let tmin = 1000000000.0
+        let tmax = -1000000000.0
+        for c in 0..3 {
+            let vi = tri_idx[t * 3 + c]
+            let v = axis_coord(xs[vi], ys[vi], zs[vi], la)
+            tmin = minf(tmin, v)
+            tmax = maxf(tmax, v)
+        }
+        let s0 = ((tmin - lmin) / seg_len).to_i64()
+        let s1 = ((tmax - lmin) / seg_len).to_i64()
+        if s0 < 0 { s0 = 0 }
+        if s1 >= segs.to_i64() { s1 = segs.to_i64() - 1 }
+        let s = s0
+        loop {
+            if s > s1 { break }
+            let lo = lmin + seg_len * s.to_f64()
+            let hi = lo + seg_len
+            let px: Vec<f64> = []
+            let py: Vec<f64> = []
+            let pz: Vec<f64> = []
+            for c in 0..3 {
+                let vi = tri_idx[t * 3 + c]
+                px.push(xs[vi])
+                py.push(ys[vi])
+                pz.push(zs[vi])
+            }
+            let ax_: Vec<f64> = []
+            let ay: Vec<f64> = []
+            let az: Vec<f64> = []
+            clip_axis(px, py, pz, la, lo, true, mut ax_, mut ay, mut az)
+            let bx: Vec<f64> = []
+            let by: Vec<f64> = []
+            let bz: Vec<f64> = []
+            clip_axis(ax_, ay, az, la, hi, false, mut bx, mut by, mut bz)
+            if bx.len() >= 3 {
+                // fan triangulate; skip degenerate (zero 3D area) fans
+                for k in 1..(bx.len() - 1) {
+                    let ux = bx[k] - bx[0]
+                    let uy = by[k] - by[0]
+                    let uz = bz[k] - bz[0]
+                    let vx = bx[k + 1] - bx[0]
+                    let vy = by[k + 1] - by[0]
+                    let vz = bz[k + 1] - bz[0]
+                    let cx = uy * vz - uz * vy
+                    let cy = uz * vx - ux * vz
+                    let cz = ux * vy - uy * vx
+                    if cx * cx + cy * cy + cz * cz > 0.000000000001 {
+                        oxs.push(bx[0])
+                        oys.push(by[0])
+                        ozs.push(bz[0])
+                        oxs.push(bx[k])
+                        oys.push(by[k])
+                        ozs.push(bz[k])
+                        oxs.push(bx[k + 1])
+                        oys.push(by[k + 1])
+                        ozs.push(bz[k + 1])
+                        otri_part.push(p)
+                        otri_chart.push(part_chart0[p] + s.to_u64())
+                    }
+                }
+            }
+            s = s + 1
+        }
+    }
+    let ntris = otri_part.len()
+    if ntris == 0 { die("all triangles degenerate after clipping")? }
+
+    // ---- shelf packing with binary-searched uniform scale ----
+    let order: Vec<u64> = []
+    for i in 0..ncharts { order.push(i) }
+    for i in 0..ncharts {
+        for j in 0..(ncharts - 1) {
+            if ch_rh[order[j]] < ch_rh[order[j + 1]] {
+                let tmp = order[j]
+                order[j] = order[j + 1]
+                order[j + 1] = tmp
+            }
+        }
+    }
+    let ch_x: Vec<f64> = Vec.filled<f64>(ncharts, 0.0)
+    let ch_y: Vec<f64> = Vec.filled<f64>(ncharts, 0.0)
+    let pad = 0.003
+    let lo_s = 0.0001
+    let hi_s = 10.0
+    for attempt in 0..48 {
+        let mid = (lo_s + hi_s) / 2.0
+        if pack_attempt(order, ch_rw, ch_rh, mid, pad, mut ch_x, mut ch_y) {
+            lo_s = mid
+        } else {
+            hi_s = mid
+        }
+    }
+    let scale = lo_s
+    let packed = pack_attempt(order, ch_rw, ch_rh, scale, pad, mut ch_x, mut ch_y)
+    let chart_area = 0.0
+    for i in 0..ncharts {
+        chart_area = chart_area + ch_rw[i] * scale * ch_rh[i] * scale
+    }
+
+    // ---- per-corner UVs + texel density stats ----
+    let uvs: Vec<f64> = Vec.filled<f64>(ntris * 6, 0.0)
+    let uv_area = 0.0
+    let dens_min = 1000000000.0
+    let dens_max = 0.0
+    for t in 0..ntris {
+        let ch = otri_chart[t]
+        for c in 0..3 {
+            let vi = t * 3 + c
+            let a0 = axis_coord(oxs[vi], oys[vi], ozs[vi], ch_ax0[ch])
+            let a1 = axis_coord(oxs[vi], oys[vi], ozs[vi], ch_ax1[ch])
+            uvs[t * 6 + c * 2] = clampf(ch_x[ch] + (a0 - ch_o0[ch]) * scale, 0.0, 1.0)
+            uvs[t * 6 + c * 2 + 1] = clampf(ch_y[ch] + (a1 - ch_o1[ch]) * scale, 0.0, 1.0)
+        }
+        let u0 = uvs[t * 6]
+        let v0 = uvs[t * 6 + 1]
+        let u1 = uvs[t * 6 + 2]
+        let v1 = uvs[t * 6 + 3]
+        let u2 = uvs[t * 6 + 4]
+        let v2 = uvs[t * 6 + 5]
+        let ua = absf((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)) / 2.0
+        uv_area = uv_area + ua
+        let a = t * 3
+        let ux = oxs[a + 1] - oxs[a]
+        let uy = oys[a + 1] - oys[a]
+        let uz = ozs[a + 1] - ozs[a]
+        let vx = oxs[a + 2] - oxs[a]
+        let vy = oys[a + 2] - oys[a]
+        let vz = ozs[a + 2] - ozs[a]
+        let cx = uy * vz - uz * vy
+        let cy = uz * vx - ux * vz
+        let cz = ux * vy - uy * vx
+        let area3d = sqrt_newton(cx * cx + cy * cy + cz * cz) / 2.0
+        if area3d > 0.000001 && ua > 0.0000000001 {
+            let dens = sqrt_newton(ua / area3d)
+            dens_min = minf(dens_min, dens)
+            dens_max = maxf(dens_max, dens)
+        }
+    }
+    if dens_min > 1000000.0 { dens_min = 0.0 }
+
+    // ---- write UV OBJ (corner-expanded) ----
+    let obj = "# sculta-blood slice3: chart-cut planar UV atlas, corner-expanded\n"
+    for t in 0..ntris {
+        for c in 0..3 {
+            let vi = t * 3 + c
+            obj.push("v ")
+            obj.push(fmt6(oxs[vi]))
+            obj.push(" ")
+            obj.push(fmt6(oys[vi]))
+            obj.push(" ")
+            obj.push(fmt6(ozs[vi]))
+            obj.push("\n")
+            obj.push("vt ")
+            obj.push(fmt6(uvs[t * 6 + c * 2]))
+            obj.push(" ")
+            obj.push(fmt6(uvs[t * 6 + c * 2 + 1]))
+            obj.push("\n")
+        }
+    }
+    for p in 0..nparts {
+        obj.push("o ")
+        obj.push(part_names[p].clone())
+        obj.push("\n")
+        for t in 0..ntris {
+            if otri_part[t] == p {
+                obj.push("f ")
+                for c in 0..3 {
+                    if c > 0 { obj.push(" ") }
+                    std.text.push_u64(mut obj, t * 3 + c + 1)
+                    obj.push("/")
+                    std.text.push_u64(mut obj, t * 3 + c + 1)
+                }
+                obj.push("\n")
+            }
+        }
+    }
+    let obj_path = prefix.clone()
+    obj_path.push("_uv.obj")
+    std.sys.write_text(obj_path, obj)?
+
+    // ---- write GLB ----
+    write_glb(prefix, part_names, otri_part, oxs, oys, ozs, uvs)?
+
+    // ---- collision hulls (AABB + OBB-PCA, UCX GLB + JSON) ----
+    let hull_stats = write_hulls(prefix, part_names, xs, ys, zs, tri_idx, tri_part,
+                                 pminx, pminy, pminz, pmaxx, pmaxy, pmaxz)?
+
+    // ---- render 4-view contact sheet, uniform scale ----
+    let panel_w: u64 = 512
+    let panel_h: u64 = 384
+    let img_w = panel_w * 2
+    let img_h = panel_h * 2
+    let img: Vec<u8> = Vec.filled<u8>(img_w * img_h * 3, 28)
+    let depth: Vec<f64> = Vec.filled<f64>(img_w * img_h, -1000000000.0)
+    let lx = 0.5
+    let ly = 0.8
+    let lz = 0.35
+    let llen = sqrt_newton(lx * lx + ly * ly + lz * lz)
+    lx = lx / llen
+    ly = ly / llen
+    lz = lz / llen
+
+    // per-view bounds, then ONE fit for all views
+    let vbminx: Vec<f64> = Vec.filled<f64>(4, 0.0)
+    let vbminy: Vec<f64> = Vec.filled<f64>(4, 0.0)
+    let vbmaxx: Vec<f64> = Vec.filled<f64>(4, 0.0)
+    let vbmaxy: Vec<f64> = Vec.filled<f64>(4, 0.0)
+    let fit = 1000000000.0
+    for view in 0..4 {
+        let bminx = 1000000000.0
+        let bminy = 1000000000.0
+        let bmaxx = -1000000000.0
+        let bmaxy = -1000000000.0
+        for i in 0..oxs.len() {
+            let pt = view_point(view, oxs[i], oys[i], ozs[i])
+            bminx = minf(bminx, pt.0)
+            bmaxx = maxf(bmaxx, pt.0)
+            bminy = minf(bminy, pt.1)
+            bmaxy = maxf(bmaxy, pt.1)
+        }
+        vbminx[view] = bminx
+        vbminy[view] = bminy
+        vbmaxx[view] = bmaxx
+        vbmaxy[view] = bmaxy
+        let spanx = maxf(bmaxx - bminx, 0.001)
+        let spany = maxf(bmaxy - bminy, 0.001)
+        fit = minf(fit, minf((panel_w.to_f64() - 32.0) / spanx, (panel_h.to_f64() - 32.0) / spany))
+    }
+
+    for view in 0..4 {
+        let ox = (view % 2) * panel_w
+        let oy = (view / 2) * panel_h
+        let ccx = (vbminx[view] + vbmaxx[view]) / 2.0
+        let ccy = (vbminy[view] + vbmaxy[view]) / 2.0
+        for t in 0..ntris {
+            let p = otri_part[t]
+            let a = t * 3
+            let b = t * 3 + 1
+            let c = t * 3 + 2
+            let ux = oxs[b] - oxs[a]
+            let uy = oys[b] - oys[a]
+            let uz = ozs[b] - ozs[a]
+            let vx = oxs[c] - oxs[a]
+            let vy = oys[c] - oys[a]
+            let vz = ozs[c] - ozs[a]
+            let nx = uy * vz - uz * vy
+            let ny = uz * vx - ux * vz
+            let nz = ux * vy - uy * vx
+            let nl = sqrt_newton(nx * nx + ny * ny + nz * nz)
+            let shade = 0.35
+            if nl > 0.0 {
+                let d = absf((nx * lx + ny * ly + nz * lz) / nl)
+                shade = 0.35 + 0.65 * d
+            }
+            let col = palette(p)
+            let r = (col.0.to_f64() * shade).to_u64()
+            let g = (col.1.to_f64() * shade).to_u64()
+            let bl = (col.2.to_f64() * shade).to_u64()
+            let pa = view_point(view, oxs[a], oys[a], ozs[a])
+            let pb = view_point(view, oxs[b], oys[b], ozs[b])
+            let pc = view_point(view, oxs[c], oys[c], ozs[c])
+            let sax = ox.to_f64() + panel_w.to_f64() / 2.0 + (pa.0 - ccx) * fit
+            let say = oy.to_f64() + panel_h.to_f64() / 2.0 - (pa.1 - ccy) * fit
+            let sbx = ox.to_f64() + panel_w.to_f64() / 2.0 + (pb.0 - ccx) * fit
+            let sby = oy.to_f64() + panel_h.to_f64() / 2.0 - (pb.1 - ccy) * fit
+            let scx = ox.to_f64() + panel_w.to_f64() / 2.0 + (pc.0 - ccx) * fit
+            let scy = oy.to_f64() + panel_h.to_f64() / 2.0 - (pc.1 - ccy) * fit
+            let denom = (sby - scy) * (sax - scx) + (scx - sbx) * (say - scy)
+            if absf(denom) < 0.000001 { continue }
+            let min_px = maxf(minf(sax, minf(sbx, scx)), ox.to_f64())
+            let max_px = minf(maxf(sax, maxf(sbx, scx)), (ox + panel_w - 1).to_f64())
+            let min_py = maxf(minf(say, minf(sby, scy)), oy.to_f64())
+            let max_py = minf(maxf(say, maxf(sby, scy)), (oy + panel_h - 1).to_f64())
+            let py = min_py.to_i64()
+            let y1 = max_py.to_i64()
+            loop {
+                if py > y1 { break }
+                let px = min_px.to_i64()
+                let x1 = max_px.to_i64()
+                loop {
+                    if px > x1 { break }
+                    let fx = px.to_f64() + 0.5
+                    let fy = py.to_f64() + 0.5
+                    let w0 = ((sby - scy) * (fx - scx) + (scx - sbx) * (fy - scy)) / denom
+                    let w1 = ((scy - say) * (fx - scx) + (sax - scx) * (fy - scy)) / denom
+                    let w2 = 1.0 - w0 - w1
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        let dep = w0 * pa.2 + w1 * pb.2 + w2 * pc.2
+                        let idx = py.to_u64() * img_w + px.to_u64()
+                        if dep > depth[idx] {
+                            depth[idx] = dep
+                            img[idx * 3] = r.to_u8()
+                            img[idx * 3 + 1] = g.to_u8()
+                            img[idx * 3 + 2] = bl.to_u8()
+                        }
+                    }
+                    px = px + 1
+                }
+                py = py + 1
+            }
+        }
+    }
+
+    // ---- PNG (stored zlib blocks, own encoder) ----
+    let raw: Vec<u8> = []
+    for row in 0..img_h {
+        raw.push(0)
+        for i in 0..(img_w * 3) {
+            raw.push(img[row * img_w * 3 + i])
+        }
+    }
+    let idat: Vec<u8> = []
+    idat.push(120)
+    idat.push(1)
+    let off: u64 = 0
+    loop {
+        let remain = raw.len() - off
+        let block = remain
+        if block > 65535 { block = 65535 }
+        let last = off + block >= raw.len()
+        if last { idat.push(1) } else { idat.push(0) }
+        idat.push((block % 256).to_u8())
+        idat.push((block / 256).to_u8())
+        let nlen = 65535 - block
+        idat.push((nlen % 256).to_u8())
+        idat.push((nlen / 256).to_u8())
+        for i in 0..block {
+            idat.push(raw[off + i])
+        }
+        off = off + block
+        if last { break }
+    }
+    let adler = adler32(raw.view_of())
+    idat.push((adler / 16777216 % 256).to_u8())
+    idat.push((adler / 65536 % 256).to_u8())
+    idat.push((adler / 256 % 256).to_u8())
+    idat.push((adler % 256).to_u8())
+
+    let png = std.bytes.Bytes.new()
+    png.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(img_w.to_u32())
+    ihdr.push_u32_be(img_h.to_u32())
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    push_chunk(mut png, "IHDR", ihdr.view_of())
+    push_chunk(mut png, "IDAT", idat.view_of())
+    push_chunk(mut png, "IEND", [])
+    let png_path = prefix.clone()
+    png_path.push("_sheet.png")
+    std.sys.Fs.write(png_path, std.bytes.Bytes.into_vec(move png))?
+
+    // ---- report ----
+    let rep = ""
+    rep.push("input_format=")
+    rep.push(input_format.clone())
+    rep.push(" parts=")
+    std.text.push_u64(mut rep, nparts)
+    rep.push(" verts_in=")
+    std.text.push_u64(mut rep, nverts_in)
+    rep.push(" tris_in=")
+    std.text.push_u64(mut rep, ntris_in)
+    rep.push(" tris_out=")
+    std.text.push_u64(mut rep, ntris)
+    rep.push(" charts=")
+    std.text.push_u64(mut rep, ncharts)
+    rep.push("\npacked=")
+    if packed { rep.push("true") } else { rep.push("false") }
+    rep.push(" uv_tri_area_pct=")
+    rep.push(fmt3(uv_area * 100.0))
+    rep.push(" chart_coverage_pct=")
+    rep.push(fmt3(chart_area * 100.0))
+    rep.push(" uv_per_m=")
+    rep.push(fmt6(scale))
+    rep.push(" texel_density_min=")
+    rep.push(fmt6(dens_min))
+    rep.push(" texel_density_max=")
+    rep.push(fmt6(dens_max))
+    rep.push("\nbbox=")
+    rep.push(fmt3(gmaxx - gminx))
+    rep.push("x")
+    rep.push(fmt3(gmaxy - gminy))
+    rep.push("x")
+    rep.push(fmt3(gmaxz - gminz))
+    rep.push(" image=")
+    std.text.push_u64(mut rep, img_w)
+    rep.push("x")
+    std.text.push_u64(mut rep, img_h)
+    rep.push(" views=iso,front,side,top uniform_scale=true")
+    rep.push("\nhulls=")
+    std.text.push_u64(mut rep, nparts)
+    rep.push(" hull_type=obb_pca hull_ratio_mean=")
+    rep.push(fmt3(hull_stats.0))
+    rep.push(" hull_ratio_max=")
+    rep.push(fmt3(hull_stats.1))
+    rep.push("\n")
+    let rep_path = prefix.clone()
+    rep_path.push("_report.txt")
+    std.sys.write_text(rep_path, rep.clone())?
+    std.sys.Stdio.write_out(rep)?
+}
+
+// ---------- collision hulls (slice 3) ----------
+// Per part: AABB + OBB. OBB axes from PCA (covariance of the part's
+// triangle corners, symmetric Jacobi eigen decomposition); extents are
+// exact projection min/max on those axes, so every part vertex is
+// inside the OBB by construction. Hull mesh = the OBB box (8 corners,
+// 12 tris) exported as UCX_<part> in <prefix>_hull.glb; numbers in
+// <prefix>_hull.json. This is a box hull, not a tight convex hull:
+// for L-shaped/diagonal parts it overestimates volume (ratio reported).
+// For axis-aligned box parts OBB volume == AABB volume (ratio ~1).
+
+fn fmt_arr3(a: f64, b: f64, c: f64) -> str {
+    let s = "["
+    s.push(fmt6(a))
+    s.push(",")
+    s.push(fmt6(b))
+    s.push(",")
+    s.push(fmt6(c))
+    s.push("]")
+    s
+}
+
+// returns (mean hull/bbox volume ratio, max ratio)
+fn write_hulls(prefix: str, part_names: Vec<str>,
+               xs: Vec<f64>, ys: Vec<f64>, zs: Vec<f64>,
+               tri_idx: Vec<u64>, tri_part: Vec<u64>,
+               pminx: Vec<f64>, pminy: Vec<f64>, pminz: Vec<f64>,
+               pmaxx: Vec<f64>, pmaxy: Vec<f64>, pmaxz: Vec<f64>)
+               -> (f64, f64) needs { std.sys.Fs, std.sys.Stdio }
+               fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let nparts = part_names.len()
+    let ntris = tri_part.len()
+    let hx: Vec<f64> = []
+    let hy: Vec<f64> = []
+    let hz: Vec<f64> = []
+    let htri_part: Vec<u64> = []
+    let hull_names: Vec<str> = []
+    let js = "{\"generator\":\"sculta-blood slice3\",\"hull_type\":\"obb_pca\",\"parts\":["
+    let ratio_sum = 0.0
+    let ratio_max = 0.0
+    for p in 0..nparts {
+        // collect part points (triangle corners) + mesh volume
+        let px: Vec<f64> = []
+        let py: Vec<f64> = []
+        let pz: Vec<f64> = []
+        let vol6 = 0.0
+        for t in 0..ntris {
+            if tri_part[t] != p { continue }
+            let a = tri_idx[t * 3]
+            let b = tri_idx[t * 3 + 1]
+            let c = tri_idx[t * 3 + 2]
+            px.push(xs[a])
+            py.push(ys[a])
+            pz.push(zs[a])
+            px.push(xs[b])
+            py.push(ys[b])
+            pz.push(zs[b])
+            px.push(xs[c])
+            py.push(ys[c])
+            pz.push(zs[c])
+            let cx = ys[b] * zs[c] - zs[b] * ys[c]
+            let cy = zs[b] * xs[c] - xs[b] * zs[c]
+            let cz = xs[b] * ys[c] - ys[b] * xs[c]
+            vol6 = vol6 + xs[a] * cx + ys[a] * cy + zs[a] * cz
+        }
+        let part_vol = absf(vol6) / 6.0
+        let n = px.len()
+        // unique points for centroid/covariance: raw triangle corners
+        // duplicate box vertices unevenly (diagonal-dependent), which
+        // skews PCA axes off the box faces. Stride-sample big parts.
+        let ux: Vec<f64> = []
+        let uy: Vec<f64> = []
+        let uz: Vec<f64> = []
+        let step: u64 = if n > 600 { (n + 599) / 600 } else { 1 }
+        let si: u64 = 0
+        loop {
+            if si >= n { break }
+            let dup = false
+            for j in 0..ux.len() {
+                if absf(px[si] - ux[j]) < 0.0000001
+                    && absf(py[si] - uy[j]) < 0.0000001
+                    && absf(pz[si] - uz[j]) < 0.0000001 {
+                    dup = true
+                }
+            }
+            if !dup {
+                ux.push(px[si])
+                uy.push(py[si])
+                uz.push(pz[si])
+            }
+            si = si + step
+        }
+        let nu = ux.len()
+        let mx = 0.0
+        let my = 0.0
+        let mz = 0.0
+        for i in 0..nu {
+            mx = mx + ux[i]
+            my = my + uy[i]
+            mz = mz + uz[i]
+        }
+        if nu > 0 {
+            mx = mx / nu.to_f64()
+            my = my / nu.to_f64()
+            mz = mz / nu.to_f64()
+        }
+        // covariance (scale-free for axes)
+        let cxx = 0.0
+        let cxy = 0.0
+        let cxz = 0.0
+        let cyy = 0.0
+        let cyz = 0.0
+        let czz = 0.0
+        for i in 0..nu {
+            let dx = ux[i] - mx
+            let dy = uy[i] - my
+            let dz = uz[i] - mz
+            cxx = cxx + dx * dx
+            cxy = cxy + dx * dy
+            cxz = cxz + dx * dz
+            cyy = cyy + dy * dy
+            cyz = cyz + dy * dz
+            czz = czz + dz * dz
+        }
+        // Jacobi eigen decomposition of symmetric 3x3 (flat row-major)
+        let a: Vec<f64> = [cxx, cxy, cxz, cxy, cyy, cyz, cxz, cyz, czz]
+        let v: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        for sweep in 0..60 {
+            let off = sqrt_newton(a[1] * a[1] + a[2] * a[2] + a[5] * a[5])
+            if off < 0.000000000001 { break }
+            for pair in 0..3 {
+                let pp: u64 = if pair == 0 { 0 } else if pair == 1 { 0 } else { 1 }
+                let qq: u64 = if pair == 0 { 1 } else if pair == 1 { 2 } else { 2 }
+                let apq = a[pp * 3 + qq]
+                if absf(apq) < 0.000000000000001 { continue }
+                let tau = (a[qq * 3 + qq] - a[pp * 3 + pp]) / (2.0 * apq)
+                let tsign = if tau >= 0.0 { 1.0 } else { -1.0 }
+                let tt = tsign / (absf(tau) + sqrt_newton(1.0 + tau * tau))
+                let cs = 1.0 / sqrt_newton(1.0 + tt * tt)
+                let sn = tt * cs
+                for k in 0..3 {
+                    let akp = a[k * 3 + pp]
+                    let akq = a[k * 3 + qq]
+                    a[k * 3 + pp] = cs * akp - sn * akq
+                    a[k * 3 + qq] = sn * akp + cs * akq
+                }
+                for k in 0..3 {
+                    let apk = a[pp * 3 + k]
+                    let aqk = a[qq * 3 + k]
+                    a[pp * 3 + k] = cs * apk - sn * aqk
+                    a[qq * 3 + k] = sn * apk + cs * aqk
+                }
+                for k in 0..3 {
+                    let vkp = v[k * 3 + pp]
+                    let vkq = v[k * 3 + qq]
+                    v[k * 3 + pp] = cs * vkp - sn * vkq
+                    v[k * 3 + qq] = sn * vkp + cs * vkq
+                }
+            }
+        }
+        // sort eigenpairs by eigenvalue desc (columns of v)
+        let evals: Vec<f64> = [a[0], a[4], a[8]]
+        let order: Vec<u64> = [0, 1, 2]
+        for i in 0..3 {
+            for j in 0..2 {
+                if evals[order[j]] < evals[order[j + 1]] {
+                    let tmp = order[j]
+                    order[j] = order[j + 1]
+                    order[j + 1] = tmp
+                }
+            }
+        }
+        // axes as flat [ax0,ay0,az0, ax1,...], normalised
+        let axes: Vec<f64> = []
+        for k in 0..3 {
+            let col = order[k]
+            let ax = v[0 * 3 + col]
+            let ay = v[1 * 3 + col]
+            let az = v[2 * 3 + col]
+            let al = sqrt_newton(ax * ax + ay * ay + az * az)
+            if al > 0.0 {
+                axes.push(ax / al)
+                axes.push(ay / al)
+                axes.push(az / al)
+            } else if k == 0 {
+                axes.push(1.0)
+                axes.push(0.0)
+                axes.push(0.0)
+            } else if k == 1 {
+                axes.push(0.0)
+                axes.push(1.0)
+                axes.push(0.0)
+            } else {
+                axes.push(0.0)
+                axes.push(0.0)
+                axes.push(1.0)
+            }
+        }
+        // right-handed: flip axis2 if needed
+        let crx = axes[1] * axes[5] - axes[2] * axes[4]
+        let cry = axes[2] * axes[3] - axes[0] * axes[5]
+        let crz = axes[0] * axes[4] - axes[1] * axes[3]
+        if crx * axes[6] + cry * axes[7] + crz * axes[8] < 0.0 {
+            axes[6] = 0.0 - axes[6]
+            axes[7] = 0.0 - axes[7]
+            axes[8] = 0.0 - axes[8]
+        }
+        // projection extents relative to centroid
+        let lo: Vec<f64> = [1000000000.0, 1000000000.0, 1000000000.0]
+        let hi: Vec<f64> = [-1000000000.0, -1000000000.0, -1000000000.0]
+        for i in 0..n {
+            let dx = px[i] - mx
+            let dy = py[i] - my
+            let dz = pz[i] - mz
+            for k in 0..3 {
+                let d = dx * axes[k * 3] + dy * axes[k * 3 + 1] + dz * axes[k * 3 + 2]
+                lo[k] = minf(lo[k], d)
+                hi[k] = maxf(hi[k], d)
+            }
+        }
+        let half: Vec<f64> = [0.0, 0.0, 0.0]
+        let mid: Vec<f64> = [0.0, 0.0, 0.0]
+        for k in 0..3 {
+            if n == 0 {
+                lo[k] = 0.0
+                hi[k] = 0.0
+            }
+            half[k] = maxf((hi[k] - lo[k]) / 2.0, 0.000001)
+            mid[k] = (hi[k] + lo[k]) / 2.0
+        }
+        let ccx = mx + axes[0] * mid[0] + axes[3] * mid[1] + axes[6] * mid[2]
+        let ccy = my + axes[1] * mid[0] + axes[4] * mid[1] + axes[7] * mid[2]
+        let ccz = mz + axes[2] * mid[0] + axes[5] * mid[1] + axes[8] * mid[2]
+        let hull_vol = 8.0 * half[0] * half[1] * half[2]
+        let aabb_vol = (pmaxx[p] - pminx[p]) * (pmaxy[p] - pminy[p])
+            * (pmaxz[p] - pminz[p])
+        let bbox_vol_ratio = maxf(aabb_vol, 0.000000000001)
+        let ratio = hull_vol / bbox_vol_ratio
+        ratio_sum = ratio_sum + ratio
+        ratio_max = maxf(ratio_max, ratio)
+
+        // hull box corners, corner-expanded tris (fixture face order)
+        let corners: Vec<f64> = []
+        for xi in 0..2 {
+            for yi in 0..2 {
+                for zi in 0..2 {
+                    let s0 = (xi.to_f64() - 0.5) * 2.0 * half[0]
+                    let s1 = (yi.to_f64() - 0.5) * 2.0 * half[1]
+                    let s2 = (zi.to_f64() - 0.5) * 2.0 * half[2]
+                    corners.push(ccx + axes[0] * s0 + axes[3] * s1 + axes[6] * s2)
+                    corners.push(ccy + axes[1] * s0 + axes[4] * s1 + axes[7] * s2)
+                    corners.push(ccz + axes[2] * s0 + axes[5] * s1 + axes[8] * s2)
+                }
+            }
+        }
+        let faces: Vec<u64> = [0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5,
+                               0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6,
+                               0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3]
+        for i in 0..36 {
+            let ci = faces[i]
+            hx.push(corners[ci * 3])
+            hy.push(corners[ci * 3 + 1])
+            hz.push(corners[ci * 3 + 2])
+            if i % 3 == 0 { htri_part.push(p) }
+        }
+        let hname = "UCX_"
+        hname.push(part_names[p].clone())
+        hull_names.push(hname.clone())
+
+        if p > 0 { js.push(",") }
+        js.push("{\"name\":\"")
+        js.push(json_escape(part_names[p]))
+        js.push("\",\"hull_mesh\":\"")
+        js.push(json_escape(hname))
+        js.push("\",\"corners\":")
+        std.text.push_u64(mut js, n)
+        js.push(",\"aabb\":{\"min\":")
+        js.push(fmt_arr3(pminx[p], pminy[p], pminz[p]))
+        js.push(",\"max\":")
+        js.push(fmt_arr3(pmaxx[p], pmaxy[p], pmaxz[p]))
+        js.push(",\"volume\":")
+        js.push(fmt6(aabb_vol))
+        js.push("},\"obb\":{\"center\":")
+        js.push(fmt_arr3(ccx, ccy, ccz))
+        js.push(",\"axes\":[")
+        js.push(fmt_arr3(axes[0], axes[1], axes[2]))
+        js.push(",")
+        js.push(fmt_arr3(axes[3], axes[4], axes[5]))
+        js.push(",")
+        js.push(fmt_arr3(axes[6], axes[7], axes[8]))
+        js.push("],\"half_extents\":")
+        js.push(fmt_arr3(half[0], half[1], half[2]))
+        js.push(",\"volume\":")
+        js.push(fmt6(hull_vol))
+        js.push("},\"part_volume\":")
+        js.push(fmt6(part_vol))
+        js.push(",\"hull_vs_bbox_volume\":")
+        js.push(fmt6(ratio))
+        js.push(",\"hull_vs_part_volume\":")
+        if part_vol > 0.000000000001 {
+            js.push(fmt6(hull_vol / part_vol))
+        } else {
+            js.push("null")
+        }
+        js.push("}")
+    }
+    js.push("]}")
+    let js_path = prefix.clone()
+    js_path.push("_hull.json")
+    std.sys.write_text(js_path, js)?
+
+    let huvs: Vec<f64> = Vec.filled<f64>(htri_part.len() * 6, 0.0)
+    let hull_prefix = prefix.clone()
+    hull_prefix.push("_hull")
+    write_glb(hull_prefix, hull_names, htri_part, hx, hy, hz, huvs)?
+    let mean = if nparts > 0 { ratio_sum / nparts.to_f64() } else { 0.0 }
+    (mean, ratio_max)
+}
+
+// ---------- GLB output ----------
+fn write_glb(prefix: str, part_names: Vec<str>, otri_part: Vec<u64>,
+             oxs: Vec<f64>, oys: Vec<f64>, ozs: Vec<f64>, uvs: Vec<f64>)
+             -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let nparts = part_names.len()
+    let ntris = otri_part.len()
+    let bin = std.bytes.Bytes.new()
+    // per-part accessor metadata
+    let bv_off: Vec<u64> = []
+    let bv_len: Vec<u64> = []
+    let acc_json = ""
+    let first_acc = true
+    for p in 0..nparts {
+        // collect this part's tris
+        let ptris: Vec<u64> = []
+        for t in 0..ntris {
+            if otri_part[t] == p { ptris.push(t) }
+        }
+        let nv = ptris.len() * 3
+        // POSITION
+        let pos_off = bin.len()
+        let mnx = 1000000000.0
+        let mny = 1000000000.0
+        let mnz = 1000000000.0
+        let mxx = -1000000000.0
+        let mxy = -1000000000.0
+        let mxz = -1000000000.0
+        for k in 0..ptris.len() {
+            for c in 0..3 {
+                let vi = ptris[k] * 3 + c
+                bin.push_u32_le(f32_encode(oxs[vi]).to_u32())
+                bin.push_u32_le(f32_encode(oys[vi]).to_u32())
+                bin.push_u32_le(f32_encode(ozs[vi]).to_u32())
+                mnx = minf(mnx, oxs[vi])
+                mny = minf(mny, oys[vi])
+                mnz = minf(mnz, ozs[vi])
+                mxx = maxf(mxx, oxs[vi])
+                mxy = maxf(mxy, oys[vi])
+                mxz = maxf(mxz, ozs[vi])
+            }
+        }
+        bv_off.push(pos_off)
+        bv_len.push(nv * 12)
+        // NORMAL (flat)
+        let nrm_off = bin.len()
+        for k in 0..ptris.len() {
+            let a = ptris[k] * 3
+            let ux = oxs[a + 1] - oxs[a]
+            let uy = oys[a + 1] - oys[a]
+            let uz = ozs[a + 1] - ozs[a]
+            let vx = oxs[a + 2] - oxs[a]
+            let vy = oys[a + 2] - oys[a]
+            let vz = ozs[a + 2] - ozs[a]
+            let nx = uy * vz - uz * vy
+            let ny = uz * vx - ux * vz
+            let nz = ux * vy - uy * vx
+            let nl = sqrt_newton(nx * nx + ny * ny + nz * nz)
+            let fx = 0.0
+            let fy = 1.0
+            let fz = 0.0
+            if nl > 0.0 {
+                fx = nx / nl
+                fy = ny / nl
+                fz = nz / nl
+            }
+            for c in 0..3 {
+                bin.push_u32_le(f32_encode(fx).to_u32())
+                bin.push_u32_le(f32_encode(fy).to_u32())
+                bin.push_u32_le(f32_encode(fz).to_u32())
+            }
+        }
+        bv_off.push(nrm_off)
+        bv_len.push(nv * 12)
+        // TEXCOORD_0
+        let uv_off = bin.len()
+        for k in 0..ptris.len() {
+            for c in 0..3 {
+                bin.push_u32_le(f32_encode(uvs[ptris[k] * 6 + c * 2]).to_u32())
+                bin.push_u32_le(f32_encode(uvs[ptris[k] * 6 + c * 2 + 1]).to_u32())
+            }
+        }
+        bv_off.push(uv_off)
+        bv_len.push(nv * 8)
+        // indices (sequential u32)
+        let idx_off = bin.len()
+        for i in 0..nv {
+            bin.push_u32_le(i.to_u32())
+        }
+        bv_off.push(idx_off)
+        bv_len.push(nv * 4)
+        // accessor JSON (4 per part, same order as bufferViews)
+        let base = p * 4
+        let specs: Vec<str> = ["5126,\"type\":\"VEC3\"", "5126,\"type\":\"VEC3\"",
+                               "5126,\"type\":\"VEC2\"", "5125,\"type\":\"SCALAR\""]
+        for k in 0..4 {
+            if !first_acc { acc_json.push(",") }
+            first_acc = false
+            acc_json.push("{\"bufferView\":")
+            std.text.push_u64(mut acc_json, base + k)
+            acc_json.push(",\"componentType\":")
+            acc_json.push(specs[k].clone())
+            acc_json.push(",\"count\":")
+            std.text.push_u64(mut acc_json, nv)
+            if k == 0 {
+                acc_json.push(",\"min\":[")
+                acc_json.push(fmt6(mnx))
+                acc_json.push(",")
+                acc_json.push(fmt6(mny))
+                acc_json.push(",")
+                acc_json.push(fmt6(mnz))
+                acc_json.push("],\"max\":[")
+                acc_json.push(fmt6(mxx))
+                acc_json.push(",")
+                acc_json.push(fmt6(mxy))
+                acc_json.push(",")
+                acc_json.push(fmt6(mxz))
+                acc_json.push("]")
+            }
+            acc_json.push("}")
+        }
+    }
+    let bin_len = bin.len()
+
+    let js = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"sculta-blood slice3\"},\"scene\":0,\"scenes\":[{\"nodes\":["
+    for p in 0..nparts {
+        if p > 0 { js.push(",") }
+        std.text.push_u64(mut js, p)
+    }
+    js.push("]}],\"nodes\":[")
+    for p in 0..nparts {
+        if p > 0 { js.push(",") }
+        js.push("{\"mesh\":")
+        std.text.push_u64(mut js, p)
+        js.push(",\"name\":\"")
+        js.push(json_escape(part_names[p]))
+        js.push("\"}")
+    }
+    js.push("],\"meshes\":[")
+    for p in 0..nparts {
+        if p > 0 { js.push(",") }
+        let base = p * 4
+        js.push("{\"name\":\"")
+        js.push(json_escape(part_names[p]))
+        js.push("\",\"primitives\":[{\"attributes\":{\"POSITION\":")
+        std.text.push_u64(mut js, base)
+        js.push(",\"NORMAL\":")
+        std.text.push_u64(mut js, base + 1)
+        js.push(",\"TEXCOORD_0\":")
+        std.text.push_u64(mut js, base + 2)
+        js.push("},\"indices\":")
+        std.text.push_u64(mut js, base + 3)
+        js.push(",\"mode\":4}]}")
+    }
+    js.push("],\"accessors\":[")
+    js.push(acc_json.clone())
+    js.push("],\"bufferViews\":[")
+    for i in 0..bv_off.len() {
+        if i > 0 { js.push(",") }
+        js.push("{\"buffer\":0,\"byteOffset\":")
+        std.text.push_u64(mut js, bv_off[i])
+        js.push(",\"byteLength\":")
+        std.text.push_u64(mut js, bv_len[i])
+        js.push("}")
+    }
+    js.push("],\"buffers\":[{\"byteLength\":")
+    std.text.push_u64(mut js, bin_len)
+    js.push("}]}")
+
+    // pad JSON to 4 with spaces, BIN already multiple of 4
+    loop {
+        if js.len() % 4 == 0 { break }
+        js.push(" ")
+    }
+    let total = 12 + 8 + js.len() + 8 + bin_len
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(1179937895)
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(js.len().to_u32())
+    out.push_u32_le(1313821514)
+    out.push_str(js.clone())
+    out.push_u32_le(bin_len.to_u32())
+    out.push_u32_le(5130562)
+    out.push_bytes(bin.view_of())
+    let glb_path = prefix.clone()
+    glb_path.push(".glb")
+    std.sys.Fs.write(glb_path, std.bytes.Bytes.into_vec(move out))?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, std.NotFound } {
+    provide { std.sys.Host } {
+        run()?
+    }
+}
