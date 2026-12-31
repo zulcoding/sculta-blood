@@ -5,7 +5,7 @@
 3. Post verdicts as append-only comments. The first line is `OVERALL <n>/100 PASS|HOLD`, the only `/100` in the comment. Include one fenced JSON block meeting the contract below. Gate: 95; maximum 10 review rounds per PR.
 4. Use `sculta-blood/blood@0.0.24` as the review profile. Consider Dot's evidence and require the exact-head Astra final gate and green exact-head CI before merging; explicit holds still apply.
 5. A reconfirmation is unscored and never upgrades HOLD. Record outcomes separately: comparator, delta, false positives/negatives, and lifecycle (sent, acknowledged, applied, merged).
-6. Extract raw Markdown via the API, not rendered HTML. Dedupe on repo + PR + head + round. Invalid format is INVALID; never infer PASS. Never overwrite historical scores.
+6. Extract raw Markdown via the API, not rendered HTML. Dedupe on repo + PR + head + reviewer + round so verdicts from different reviewers stay separate. Invalid format is INVALID; never infer PASS. Never overwrite historical scores.
 
 ## Verdict JSON contract
 
