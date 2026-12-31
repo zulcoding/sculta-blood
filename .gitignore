@@ -1,5 +1,6 @@
 out_*
 out.*
+blood.tar.gz
 __pycache__/
 sculta-blood
 *.pyc
